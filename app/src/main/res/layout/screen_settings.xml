@@ -1,0 +1,130 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/screen_settings"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:orientation="vertical"
+    android:paddingStart="12dp"
+    android:paddingTop="8dp"
+    android:paddingEnd="12dp"
+    android:paddingBottom="8dp"
+    android:visibility="gone">
+
+    <TextView
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:fontFamily="monospace"
+        android:letterSpacing="0.16"
+        android:text="КОНФИГИ // ПОДПИСКА"
+        android:textColor="#ff8aa0b0"
+        android:textSize="14sp"
+        android:textStyle="bold" />
+
+    <EditText
+        android:id="@+id/input"
+        android:layout_width="match_parent"
+        android:layout_height="88dp"
+        android:layout_marginTop="8dp"
+        android:background="@drawable/settings_input_bg"
+        android:fontFamily="monospace"
+        android:gravity="top|start"
+        android:hint="вставь vless:// vmess:// trojan:// ss:// или [Interface] ..."
+        android:inputType="textMultiLine"
+        android:padding="8dp"
+        android:textColor="#ffc8d0d4"
+        android:textColorHint="#ff5a6470"
+        android:textSize="11sp" />
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="8dp"
+        android:orientation="horizontal">
+
+        <Button
+            android:id="@+id/btn_paste"
+            android:layout_width="0dp"
+            android:layout_height="48dp"
+            android:layout_marginEnd="6dp"
+            android:layout_weight="1"
+            android:background="@drawable/hacker_button_bg"
+            android:fontFamily="monospace"
+            android:text="ВСТАВИТЬ"
+            android:textColor="#ff8aa0b0"
+            android:textSize="11sp" />
+
+        <Button
+            android:id="@+id/btn_add"
+            android:layout_width="0dp"
+            android:layout_height="48dp"
+            android:layout_marginEnd="6dp"
+            android:layout_weight="1"
+            android:background="@drawable/hacker_button_bg"
+            android:fontFamily="monospace"
+            android:text="ДОБАВИТЬ"
+            android:textColor="#ff8aa0b0"
+            android:textSize="11sp" />
+
+        <Button
+            android:id="@+id/btn_sub"
+            android:layout_width="0dp"
+            android:layout_height="48dp"
+            android:layout_weight="1"
+            android:background="@drawable/hacker_button_bg"
+            android:fontFamily="monospace"
+            android:text="ПОДПИСКА"
+            android:textColor="#ff8aa0b0"
+            android:textSize="11sp" />
+    </LinearLayout>
+
+    <ListView
+        android:id="@+id/list"
+        android:layout_width="match_parent"
+        android:layout_height="0dp"
+        android:layout_marginTop="8dp"
+        android:layout_weight="1"
+        android:background="@drawable/panel_right"
+        android:divider="#ff22282c"
+        android:dividerHeight="1dp"
+        android:padding="4dp" />
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="8dp"
+        android:orientation="horizontal">
+
+        <Button
+            android:id="@+id/btn_delete"
+            android:layout_width="match_parent"
+            android:layout_height="48dp"
+            android:background="@drawable/hacker_button_bg"
+            android:fontFamily="monospace"
+            android:text="УДАЛИТЬ ВЫБРАННЫЙ"
+            android:textColor="#ffb09090"
+            android:textSize="11sp" />
+    </LinearLayout>
+
+    <TextView
+        android:id="@+id/log"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="6dp"
+        android:fontFamily="monospace"
+        android:maxLines="3"
+        android:ellipsize="start"
+        android:text=""
+        android:textColor="#ff8aaa98"
+        android:textSize="10sp" />
+
+    <TextView
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="6dp"
+        android:fontFamily="monospace"
+        android:gravity="center"
+        android:letterSpacing="0.08"
+        android:text="vpn-cborchik  //  автор: vpn-ot-cvetika"
+        android:textColor="#ff5a6a70"
+        android:textSize="9sp" />
+</LinearLayout>

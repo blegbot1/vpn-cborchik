@@ -1,0 +1,137 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/screen_warp"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:orientation="vertical"
+    android:paddingStart="12dp"
+    android:paddingTop="8dp"
+    android:paddingEnd="12dp"
+    android:paddingBottom="8dp"
+    android:visibility="gone">
+
+    <TextView
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:fontFamily="monospace"
+        android:letterSpacing="0.16"
+        android:text="WARP // AMNEZIAWG"
+        android:textColor="#ff8aa0b0"
+        android:textSize="14sp"
+        android:textStyle="bold" />
+
+    <TextView
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="4dp"
+        android:fontFamily="monospace"
+        android:text="сгенерируй новый бесплатный WARP-ключ Cloudflare и подключайся в один тап"
+        android:textColor="#ff6a7278"
+        android:textSize="10sp" />
+
+    <Button
+        android:id="@+id/btn_gen_warp"
+        android:layout_width="match_parent"
+        android:layout_height="52dp"
+        android:layout_marginTop="12dp"
+        android:background="@drawable/hacker_button_bg"
+        android:fontFamily="monospace"
+        android:text="⚡ СГЕНЕРИРОВАТЬ WARP"
+        android:textColor="#ff8ac8a8"
+        android:textSize="13sp"
+        android:textStyle="bold" />
+
+    <TextView
+        android:id="@+id/warp_status"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="8dp"
+        android:fontFamily="monospace"
+        android:text="ключ не сгенерирован"
+        android:textColor="#ff7a9098"
+        android:textSize="11sp" />
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="8dp"
+        android:background="@drawable/metric_box"
+        android:orientation="vertical"
+        android:padding="10dp">
+
+        <TextView
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:fontFamily="monospace"
+            android:letterSpacing="0.15"
+            android:text="КОНФИГ"
+            android:textColor="#ff6a7278"
+            android:textSize="9sp" />
+
+        <TextView
+            android:id="@+id/warp_config_preview"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="4dp"
+            android:fontFamily="monospace"
+            android:maxLines="6"
+            android:ellipsize="end"
+            android:text="—"
+            android:textColor="#ff8aaa98"
+            android:textSize="10sp" />
+    </LinearLayout>
+
+    <Button
+        android:id="@+id/btn_connect_warp"
+        android:layout_width="match_parent"
+        android:layout_height="52dp"
+        android:layout_marginTop="10dp"
+        android:background="@drawable/hacker_button_bg"
+        android:fontFamily="monospace"
+        android:text="ПОДКЛЮЧИТЬСЯ К WARP"
+        android:textColor="#ff8ac8a8"
+        android:textSize="13sp"
+        android:textStyle="bold" />
+
+    <View
+        android:layout_width="match_parent"
+        android:layout_height="1dp"
+        android:layout_marginTop="14dp"
+        android:layout_marginBottom="10dp"
+        android:background="#ff22282c" />
+
+    <TextView
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:fontFamily="monospace"
+        android:text="свой AmneziaWG / WireGuard конфиг"
+        android:textColor="#ff6a7278"
+        android:textSize="10sp" />
+
+    <EditText
+        android:id="@+id/input_warp"
+        android:layout_width="match_parent"
+        android:layout_height="0dp"
+        android:layout_marginTop="6dp"
+        android:layout_weight="1"
+        android:background="@drawable/settings_input_bg"
+        android:fontFamily="monospace"
+        android:gravity="top|start"
+        android:hint="[Interface]&#10;PrivateKey = ...&#10;[Peer]&#10;Endpoint = ..."
+        android:inputType="textMultiLine"
+        android:padding="8dp"
+        android:textColor="#ffc8d0d4"
+        android:textColorHint="#ff5a6470"
+        android:textSize="10sp" />
+
+    <Button
+        android:id="@+id/btn_warp_import"
+        android:layout_width="match_parent"
+        android:layout_height="48dp"
+        android:layout_marginTop="8dp"
+        android:background="@drawable/hacker_button_bg"
+        android:fontFamily="monospace"
+        android:text="ИСПОЛЬЗОВАТЬ СВОЙ КОНФИГ"
+        android:textColor="#ff8aa0b0"
+        android:textSize="12sp" />
+</LinearLayout>

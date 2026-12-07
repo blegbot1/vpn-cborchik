@@ -1,0 +1,68 @@
+package com.cyberportal.lite;
+
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Locale;
+
+/**
+ * Разбор WARP / WireGuard / AmneziaWG INI.
+ * Сырой текст отдаётся в awg-go как есть (с AWG-ключами), а поля
+ * Address/DNS/MTU/AllowedIPs нужны, чтобы собрать VpnService TUN.
+ */
+public final class WarpConfig {
+
+    public final String raw;
+    public final List<String> addresses = new ArrayList<>();
+    public final List<String> dns = new ArrayList<>();
+    public final List<String> allowedIps = new ArrayList<>();
+    public int mtu = 1280;
+
+    private WarpConfig(String raw) {
+        this.raw = raw;
+    }
+
+    public static WarpConfig parse(String input) {
+        if (input == null) throw new IllegalArgumentException("пустой конфиг");
+        String raw = input.replace("\r\n", "\n").trim();
+        String low = raw.toLowerCase(Locale.ROOT);
+        if (!low.contains("[interface]")) {
+            throw new IllegalArgumentException("нет секции [Interface]");
+        }
+        if (!low.contains("[peer]")) {
+            throw new IllegalArgumentException("нет секции [Peer]");
+        }
+        WarpConfig c = new WarpConfig(raw);
+        String section = "";
+        for (String line : raw.split("\n")) {
+            String t = line.trim();
+            if (t.isEmpty() || t.startsWith("#") || t.startsWith(";")) continue;
+            if (t.startsWith("[")) { section = t.toLowerCase(Locale.ROOT); continue; }
+            int eq = t.indexOf('=');
+            if (eq < 0) continue;
+            String key = t.substring(0, eq).trim().toLowerCase(Locale.ROOT).replace(" ", "");
+            String val = t.substring(eq + 1).trim();
+            if (section.startsWith("[interface")) {
+                if (key.equals("address")) addAll(c.addresses, val);
+                else if (key.equals("dns")) addAll(c.dns, val);
+                else if (key.equals("mtu")) {
+                    try { c.mtu = Integer.parseInt(val); } catch (Exception ignored) { }
+                }
+            } else if (section.startsWith("[peer")) {
+                if (key.equals("allowedips")) addAll(c.allowedIps, val);
+            }
+        }
+        if (c.addresses.isEmpty()) throw new IllegalArgumentException("нет Address в [Interface]");
+        if (c.allowedIps.isEmpty()) {
+            c.allowedIps.add("0.0.0.0/0");
+            c.allowedIps.add("::/0");
+        }
+        return c;
+    }
+
+    private static void addAll(List<String> out, String csv) {
+        for (String x : csv.split(",")) {
+            String s = x.trim();
+            if (!s.isEmpty()) out.add(s);
+        }
+    }
+}
