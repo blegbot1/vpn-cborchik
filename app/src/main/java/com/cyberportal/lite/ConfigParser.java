@@ -473,11 +473,10 @@ public final class ConfigParser {
         c.setRequestProperty("User-Agent", "CyberPortalLite/1.0");
         try {
             int code = c.getResponseCode();
-            String body = readAll(c.getInputStream());
             if (code < 200 || code >= 300) {
                 throw new IllegalStateException("http " + code);
             }
-            return body;
+            return readAll(c.getInputStream());
         } finally {
             c.disconnect();
         }

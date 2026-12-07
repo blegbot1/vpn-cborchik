@@ -104,24 +104,8 @@
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
         android:fontFamily="monospace"
-        android:text="свой AmneziaWG / WireGuard конфиг"
+        android:text="свой AmneziaWG / WireGuard конфиг — только из файла"
         android:textColor="#ff6a7278"
-        android:textSize="10sp" />
-
-    <EditText
-        android:id="@+id/input_warp"
-        android:layout_width="match_parent"
-        android:layout_height="0dp"
-        android:layout_marginTop="6dp"
-        android:layout_weight="1"
-        android:background="@drawable/settings_input_bg"
-        android:fontFamily="monospace"
-        android:gravity="top|start"
-        android:hint="[Interface]&#10;PrivateKey = ...&#10;[Peer]&#10;Endpoint = ..."
-        android:inputType="textMultiLine"
-        android:padding="8dp"
-        android:textColor="#ffc8d0d4"
-        android:textColorHint="#ff5a6470"
         android:textSize="10sp" />
 
     <Button
@@ -131,7 +115,48 @@
         android:layout_marginTop="8dp"
         android:background="@drawable/hacker_button_bg"
         android:fontFamily="monospace"
-        android:text="ИСПОЛЬЗОВАТЬ СВОЙ КОНФИГ"
+        android:text="ЗАГРУЗИТЬ КОНФИГ ИЗ ФАЙЛА"
         android:textColor="#ff8aa0b0"
         android:textSize="12sp" />
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="12dp"
+        android:gravity="center_vertical"
+        android:orientation="horizontal">
+
+        <TextView
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:fontFamily="monospace"
+            android:letterSpacing="0.15"
+            android:text="МОИ WARP"
+            android:textColor="#ff8aa0b0"
+            android:textSize="11sp"
+            android:textStyle="bold" />
+
+        <TextView
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:fontFamily="monospace"
+            android:text="тап — подключить, удержание — удалить"
+            android:textColor="#ff5a6470"
+            android:textSize="9sp" />
+    </LinearLayout>
+
+    <ScrollView
+        android:layout_width="match_parent"
+        android:layout_height="0dp"
+        android:layout_marginTop="6dp"
+        android:layout_weight="1"
+        android:scrollbars="none">
+
+        <LinearLayout
+            android:id="@+id/warp_list_container"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="vertical" />
+    </ScrollView>
 </LinearLayout>

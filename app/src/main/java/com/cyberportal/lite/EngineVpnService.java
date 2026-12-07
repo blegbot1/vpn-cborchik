@@ -48,9 +48,17 @@ public class EngineVpnService extends VpnService {
 
     private static volatile boolean running;
     private static volatile String lastStatus = "";
+    private static volatile int socksPort = -1;
 
     private ParcelFileDescriptor tun;
     private Thread worker;
+    private volatile boolean statsStop;
+    private final Object startLock = new Object();
+    private final Object nativeLock = new Object();
+    private volatile boolean starting;
+    private volatile boolean engineStarted;
+    private volatile boolean hevStarted;
+    private volatile boolean stopRequested;
 
     public static boolean isRunning() {
         return running;
@@ -78,21 +86,35 @@ public class EngineVpnService extends VpnService {
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
         String action = intent == null ? null : intent.getAction();
-        if (ACTION_STOP.equals(action)) {
+        if (ACTION_STOP.equals(action) || intent == null) {
             stopAll();
             try { stopForeground(STOP_FOREGROUND_REMOVE); } catch (Throwable ignored) { }
             stopSelf();
             return START_NOT_STICKY;
         }
 
+        if (running) {
+            stopAll();
+        }
+
+        synchronized (startLock) {
+            if (starting) {
+                Log.i(TAG, "start ignored: already starting");
+                return START_NOT_STICKY;
+            }
+            starting = true;
+        }
+        Log.i(TAG, "start selection=" + intent.getStringExtra(EXTRA_SELECTION));
+
+        stopRequested = false;
         startForeground(NOTIF_ID, notification("подключение..."));
 
-        final String selection = intent == null ? null : intent.getStringExtra(EXTRA_SELECTION);
-        final String transport = intent == null ? null : intent.getStringExtra(EXTRA_TRANSPORT);
+        final String selection = intent.getStringExtra(EXTRA_SELECTION);
+        final String transport = intent.getStringExtra(EXTRA_TRANSPORT);
 
         worker = new Thread(() -> runEngine(selection, transport), "engine-tunnel");
         worker.start();
-        return START_STICKY;
+        return START_NOT_STICKY;
     }
 
     private void runEngine(String selection, String transport) {
@@ -154,7 +176,15 @@ public class EngineVpnService extends VpnService {
             cfg.setSocksAuthEnabled("false");
 
             broadcast("движок: запуск...");
-            ClientResult res = Gfvpnclient.start(cfg);
+            ClientResult res;
+            engineStarted = true;
+            synchronized (nativeLock) {
+                res = Gfvpnclient.start(cfg);
+            }
+            if (stopRequested) {
+                stopAll();
+                return;
+            }
             Exception err = res == null ? new IllegalStateException("start() вернул null") : res.getError();
             if (err != null) {
                 broadcast("движок: ошибка " + err.getMessage());
@@ -171,18 +201,103 @@ public class EngineVpnService extends VpnService {
 
             File hev = new File(getCacheDir(), "cplite-engine.yaml");
             write(hev, hevConfig(port));
-            TProxyService.TProxyStartService(hev.getAbsolutePath(), tun.getFd());
+            try {
+                synchronized (nativeLock) {
+                    if (statsStop) return;
+                    hevStarted = true;
+                    TProxyService.TProxyStartService(hev.getAbsolutePath(), tun.getFd());
+                }
+            } catch (Throwable t) {
+                throw new IllegalStateException("hev не стартовал: " + t);
+            }
+            if (stopRequested) {
+                stopAll();
+                return;
+            }
 
+            socksPort = port;
             running = true;
             updateNotification("подключено");
             broadcast("статус: подключено (сервера КИБЕРПОРТАЛ, порт " + port + ")");
+            startStats(port);
         } catch (Throwable t) {
             Log.e(TAG, "start failed", t);
             broadcast("ошибка: " + t);
             stopAll();
             try { stopForeground(STOP_FOREGROUND_REMOVE); } catch (Throwable ignored) { }
             stopSelf();
+        } finally {
+            starting = false;
         }
+    }
+
+    /**
+     * Живая статистика движка: TProxyGetStats даёт [tx_packets, tx_bytes,
+     * rx_packets, rx_bytes]; пинг меряем через локальный SOCKS (реальный туннель).
+     */
+    private void startStats(final int port) {
+        statsStop = false;
+        Thread t = new Thread(() -> {
+            long prevRx = -1;
+            long prevTx = -1;
+            long prevAt = 0;
+            long ping = -1;
+            int tick = 0;
+            while (!statsStop && running) {
+                try { Thread.sleep(2000); } catch (InterruptedException e) { return; }
+                if (statsStop || !running) return;
+                long rx = -1;
+                long tx = -1;
+                try {
+                    long[] s;
+                    synchronized (nativeLock) {
+                        if (statsStop || !running) return;
+                        s = TProxyService.TProxyGetStats();
+                    }
+                    if (s != null && s.length >= 4) {
+                        tx = s[1];
+                        rx = s[3];
+                    }
+                } catch (Throwable e) {
+                    Log.w(TAG, "stats failed: " + e);
+                }
+                long now = System.currentTimeMillis();
+                long rxSpeed = -1;
+                long txSpeed = -1;
+                if (rx >= 0 && prevRx >= 0 && now > prevAt) {
+                    double dt = (now - prevAt) / 1000.0;
+                    long drx = rx - prevRx;
+                    long dtx = tx - prevTx;
+                    if (drx >= 0) rxSpeed = (long) (drx / dt);
+                    if (dtx >= 0) txSpeed = (long) (dtx / dt);
+                }
+                if (rx >= 0) prevRx = rx;
+                if (tx >= 0) prevTx = tx;
+                prevAt = now;
+
+                if (tick++ % 3 == 0) {
+                    // пинг меряем напрямую: приложение исключено из VPN,
+                    // зато не дёргаем SOCKS-порт движка лишними коннектами
+                    ping = Stats.pingTcp("1.1.1.1", 443, 2500);
+                }
+                updateNotification(Stats.line(rxSpeed, txSpeed, ping)
+                        + "\n" + Stats.total(rx, tx));
+                broadcastStats(rxSpeed, txSpeed, ping, rx, tx);
+            }
+        }, "engine-stats");
+        t.setDaemon(true);
+        t.start();
+    }
+
+    private void broadcastStats(long rx, long tx, long ping, long rxTotal, long txTotal) {
+        Intent i = new Intent(MainActivity.ACTION_STATS);
+        i.setPackage(getPackageName());
+        i.putExtra(MainActivity.EXTRA_RX, rx);
+        i.putExtra(MainActivity.EXTRA_TX, tx);
+        i.putExtra(MainActivity.EXTRA_PING, ping);
+        i.putExtra(MainActivity.EXTRA_RX_TOTAL, rxTotal);
+        i.putExtra(MainActivity.EXTRA_TX_TOTAL, txTotal);
+        sendBroadcast(i);
     }
 
     private String hevConfig(int port) {
@@ -209,13 +324,27 @@ public class EngineVpnService extends VpnService {
 
     private void stopAll() {
         boolean was = running;
+        stopRequested = true;
+        statsStop = true;
         running = false;
+        starting = false;
+        socksPort = -1;
         try {
-            TProxyService.TProxyStopService();
+            synchronized (nativeLock) {
+                if (hevStarted) {
+                    hevStarted = false;
+                    TProxyService.TProxyStopService();
+                }
+            }
         } catch (Throwable ignored) {
         }
         try {
-            Gfvpnclient.stop();
+            synchronized (nativeLock) {
+                if (engineStarted) {
+                    engineStarted = false;
+                    Gfvpnclient.stop();
+                }
+            }
         } catch (Throwable ignored) {
         }
         try {
@@ -268,12 +397,24 @@ public class EngineVpnService extends VpnService {
         Notification.Builder b = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
                 ? new Notification.Builder(this, CHANNEL)
                 : new Notification.Builder(this);
-        return b.setContentTitle("КИБЕРПОРТАЛ LITE")
-                .setContentText(text)
+        String line1 = text;
+        String line2 = null;
+        int nl = text == null ? -1 : text.indexOf('\n');
+        if (nl >= 0) {
+            line1 = text.substring(0, nl);
+            line2 = text.substring(nl + 1);
+        }
+        b.setContentTitle("КИБЕРПОРТАЛ LITE")
+                .setContentText(line1)
                 .setSmallIcon(R.drawable.ic_stat)
                 .setContentIntent(pi)
                 .setOngoing(true)
-                .build();
+                .setOnlyAlertOnce(true);
+        if (line2 != null) {
+            b.setSubText(line2)
+                    .setStyle(new Notification.BigTextStyle().bigText(line1 + " · " + line2));
+        }
+        return b.build();
     }
 
     private static void write(File f, String s) throws Exception {

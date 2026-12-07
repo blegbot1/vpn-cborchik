@@ -1,5 +1,6 @@
 package com.cyberportal.lite;
 
+import android.Manifest;
 import android.app.Activity;
 import android.content.BroadcastReceiver;
 import android.content.ClipData;
@@ -8,6 +9,7 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.SharedPreferences;
+import android.content.pm.PackageManager;
 import android.graphics.Color;
 import android.graphics.PorterDuff;
 import android.graphics.Typeface;
@@ -28,6 +30,7 @@ import android.widget.ListView;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.io.ByteArrayOutputStream;
@@ -47,8 +50,18 @@ public class MainActivity extends Activity {
     public static final String ACTION_STATE = "com.cyberportal.lite.STATE";
     public static final String EXTRA_MSG = "msg";
 
+    public static final String ACTION_STATS = "com.cyberportal.lite.STATS";
+    public static final String EXTRA_RX = "rx";
+    public static final String EXTRA_TX = "tx";
+    public static final String EXTRA_PING = "ping";
+    public static final String EXTRA_RX_TOTAL = "rx_total";
+    public static final String EXTRA_TX_TOTAL = "tx_total";
+
     private static final String PREFS = "cyberportal_lite";
     private static final String WARP_API = "http://201.58.186.122:3100/api/warp";
+    private static final String SUBS_BASE = "https://warp-gen.cyb-portal.org/CP-";
+    private static final int SUBS_MAX = 44;
+    private static final int REQ_WARP_FILE = 91;
 
     private static final int TAB_VPN = 0;
     private static final int TAB_SERVERS = 1;
@@ -93,9 +106,15 @@ public class MainActivity extends Activity {
     private TextView warpStatus;
     private TextView warpConfigPreview;
     private ButtonLike btnConnectWarp;
-    private EditText inputWarp;
     private ButtonLike btnWarpImport;
+    private LinearLayout warpListContainer;
     private String generatedWarpRaw = null;
+
+    /* subscriptions */
+    private TextView btnSubs;
+    private TextView btnSubsAll;
+    private TextView subsStatus;
+    private LinearLayout subListContainer;
 
     private String selection = "auto";
     private final Map<String, Integer> countryCounts = new LinkedHashMap<>();
@@ -109,11 +128,28 @@ public class MainActivity extends Activity {
     private String lastDetail = "";
     private String lastNode = "";
 
+    /* статистика, приходит из сервисов */
+    private long statRx = -1;
+    private long statTx = -1;
+    private long statPing = -1;
+    private long statRxTotal = -1;
+    private long statTxTotal = -1;
+
     private final Handler ui = new Handler(Looper.getMainLooper());
 
     private final BroadcastReceiver receiver = new BroadcastReceiver() {
         @Override
         public void onReceive(Context context, Intent intent) {
+            if (intent == null) return;
+            if (ACTION_STATS.equals(intent.getAction())) {
+                statRx = intent.getLongExtra(EXTRA_RX, -1);
+                statTx = intent.getLongExtra(EXTRA_TX, -1);
+                statPing = intent.getLongExtra(EXTRA_PING, -1);
+                statRxTotal = intent.getLongExtra(EXTRA_RX_TOTAL, -1);
+                statTxTotal = intent.getLongExtra(EXTRA_TX_TOTAL, -1);
+                refreshStatus();
+                return;
+            }
             String msg = intent.getStringExtra(EXTRA_MSG);
             if (msg == null) return;
             lastDetail = msg;
@@ -139,6 +175,13 @@ public class MainActivity extends Activity {
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         setContentView(R.layout.activity_main);
+
+        // Android 13+: без POST_NOTIFICATIONS уведомление со статистикой не показывается
+        if (Build.VERSION.SDK_INT >= 33
+                && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
+                != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, 90);
+        }
 
         input = findViewById(R.id.input);
         list = findViewById(R.id.list);
@@ -166,8 +209,13 @@ public class MainActivity extends Activity {
         warpStatus = findViewById(R.id.warp_status);
         warpConfigPreview = findViewById(R.id.warp_config_preview);
         btnConnectWarp = new ButtonLike((TextView) findViewById(R.id.btn_connect_warp));
-        inputWarp = findViewById(R.id.input_warp);
         btnWarpImport = new ButtonLike((TextView) findViewById(R.id.btn_warp_import));
+        warpListContainer = findViewById(R.id.warp_list_container);
+
+        btnSubs = findViewById(R.id.btn_subs);
+        btnSubsAll = findViewById(R.id.btn_subs_all);
+        subsStatus = findViewById(R.id.subs_status);
+        subListContainer = findViewById(R.id.sub_list_container);
 
         screens = new LinearLayout[]{
                 findViewById(R.id.screen_vpn),
@@ -218,16 +266,20 @@ public class MainActivity extends Activity {
 
         setupServers();
         setupWarp();
+        setupSubs();
 
         items.addAll(Store.load(this));
         if (items.isEmpty()) preloadDefaultWarp();
         adapter.notifyDataSetChanged();
+        rebuildWarpList();
+        renderSubsCache();
         showTab(TAB_VPN);
         refreshStatus();
         refreshWarpUi();
         selfTest();
 
         IntentFilter filter = new IntentFilter(ACTION_STATE);
+        filter.addAction(ACTION_STATS);
         if (Build.VERSION.SDK_INT >= 33) {
             registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED);
         } else {
@@ -449,26 +501,198 @@ public class MainActivity extends Activity {
         btnGenWarp.setOnClickListener(v -> generateWarp());
         btnConnectWarp.setOnClickListener(v -> {
             if (generatedWarpRaw == null || generatedWarpRaw.trim().isEmpty()) {
-                toast("сначала сгенерируй WARP");
+                toast("сначала сгенерируй WARP или загрузи конфиг");
                 return;
             }
             connectWarp(generatedWarpRaw);
         });
-        btnWarpImport.setOnClickListener(v -> {
-            String raw = inputWarp.getText().toString().trim();
-            if (raw.isEmpty()) {
-                toast("вставь свой AWG/WireGuard конфиг");
-                return;
+        btnWarpImport.setOnClickListener(v -> pickWarpFile());
+    }
+
+    /** WARP/AWG-конфиг загружается только из файла — без ручного ввода. */
+    private void pickWarpFile() {
+        Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+        i.addCategory(Intent.CATEGORY_OPENABLE);
+        i.setType("*/*");
+        try {
+            startActivityForResult(i, REQ_WARP_FILE);
+        } catch (Throwable t) {
+            toast("нет файлового менеджера: " + t);
+        }
+    }
+
+    private String readUriText(android.net.Uri uri) throws Exception {
+        try (InputStream in = getContentResolver().openInputStream(uri)) {
+            if (in == null) throw new IllegalStateException("пустой файл");
+            ByteArrayOutputStream bos = new ByteArrayOutputStream();
+            byte[] buf = new byte[8192];
+            int n;
+            while ((n = in.read(buf)) > 0) bos.write(buf, 0, n);
+            return new String(bos.toByteArray(), StandardCharsets.UTF_8);
+        }
+    }
+
+    /* ---- список сохранённых WARP ---- */
+
+    private JSONArray warpEntries() {
+        try {
+            String s = getSharedPreferences(PREFS, MODE_PRIVATE).getString("warp_saved", "");
+            if (s == null || s.isEmpty()) return new JSONArray();
+            return new JSONArray(s);
+        } catch (Exception e) {
+            return new JSONArray();
+        }
+    }
+
+    private void persistWarpEntries(JSONArray arr) {
+        getSharedPreferences(PREFS, MODE_PRIVATE).edit().putString("warp_saved", arr.toString()).apply();
+    }
+
+    private void addWarpEntry(String raw, String name) {
+        if (raw == null || raw.trim().isEmpty()) return;
+        JSONArray arr = warpEntries();
+        JSONArray next = new JSONArray();
+        try {
+            next.put(new JSONObject()
+                    .put("name", name)
+                    .put("raw", raw)
+                    .put("ts", System.currentTimeMillis()));
+            for (int i = 0; i < arr.length(); i++) {
+                JSONObject o = arr.optJSONObject(i);
+                if (o == null) continue;
+                if (raw.equals(o.optString("raw"))) continue;
+                next.put(o);
             }
-            if (!ConfigItem.TYPE_WARP.equals(ConfigParser.detect(raw))) {
-                toast("это не WireGuard/AmneziaWG конфиг");
-                return;
+        } catch (Exception ignored) {
+        }
+        persistWarpEntries(next);
+        rebuildWarpList();
+    }
+
+    private void deleteWarpEntry(int index) {
+        JSONArray arr = warpEntries();
+        JSONObject victim = arr.optJSONObject(index);
+        String removed = victim == null ? null : victim.optString("raw");
+        JSONArray next = new JSONArray();
+        for (int i = 0; i < arr.length(); i++) {
+            if (i == index) continue;
+            JSONObject o = arr.optJSONObject(i);
+            if (o != null) next.put(o);
+        }
+        persistWarpEntries(next);
+        // удалили активный конфиг — переключаемся на первый из оставшихся
+        if (removed != null && removed.equals(generatedWarpRaw)) {
+            JSONObject first = next.optJSONObject(0);
+            generatedWarpRaw = first == null ? null : first.optString("raw");
+            saveWarp(generatedWarpRaw == null ? "" : generatedWarpRaw);
+            if (warpStatus != null) {
+                warpStatus.setText(generatedWarpRaw == null ? "ключ не сгенерирован" : "ключ готов ✓");
             }
-            generatedWarpRaw = raw;
-            saveWarp(raw);
             refreshWarpUi();
-            toast("свой конфиг сохранён");
-        });
+        }
+        rebuildWarpList();
+    }
+
+    private void rebuildWarpList() {
+        if (warpListContainer == null) return;
+        warpListContainer.removeAllViews();
+        JSONArray arr = warpEntries();
+        if (arr.length() == 0) {
+            TextView empty = new TextView(this);
+            empty.setText("пока пусто — сгенерируй или загрузи конфиг");
+            empty.setTextColor(Color.parseColor("#FF6A7278"));
+            empty.setTextSize(11);
+            empty.setTypeface(Typeface.MONOSPACE);
+            empty.setPadding(0, dp(8), 0, dp(8));
+            warpListContainer.addView(empty);
+            return;
+        }
+        for (int i = 0; i < arr.length(); i++) {
+            final int index = i;
+            JSONObject o = arr.optJSONObject(i);
+            if (o == null) continue;
+            final String raw = o.optString("raw");
+            String name = o.optString("name", "WARP");
+            String ep = fieldValue(raw, "endpoint");
+            String addr = fieldValue(raw, "address");
+
+            LinearLayout row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.VERTICAL);
+            row.setLayoutParams(new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+            row.setPadding(dp(10), dp(9), dp(10), dp(9));
+            row.setBackgroundResource(R.drawable.mode_tile_bg);
+            row.setClickable(true);
+            row.setFocusable(true);
+
+            TextView title = new TextView(this);
+            title.setText(name);
+            title.setTextColor(Color.parseColor("#FFE8F4F6"));
+            title.setTextSize(13);
+            title.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+            title.setMaxLines(1);
+            title.setEllipsize(TextUtils.TruncateAt.END);
+            row.addView(title);
+
+            TextView sub = new TextView(this);
+            sub.setText("address: " + (addr.isEmpty() ? "—" : addr) + "   endpoint: " + (ep.isEmpty() ? "—" : ep));
+            sub.setTextColor(Color.parseColor("#FF7A9098"));
+            sub.setTextSize(10);
+            sub.setTypeface(Typeface.MONOSPACE);
+            sub.setMaxLines(1);
+            sub.setEllipsize(TextUtils.TruncateAt.END);
+            row.addView(sub);
+
+            row.setOnClickListener(v -> {
+                generatedWarpRaw = raw;
+                saveWarp(raw);
+                refreshWarpUi();
+                toast("подключаю выбранный WARP");
+                connectWarp(raw);
+            });
+            row.setOnLongClickListener(v -> {
+                new android.app.AlertDialog.Builder(this)
+                        .setTitle("удалить WARP?")
+                        .setMessage(name)
+                        .setPositiveButton("удалить", (d, w) -> deleteWarpEntry(index))
+                        .setNegativeButton("отмена", null)
+                        .show();
+                return true;
+            });
+
+            warpListContainer.addView(row);
+
+            View divider = new View(this);
+            LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, dp(1));
+            dlp.setMarginStart(dp(10));
+            dlp.setMarginEnd(dp(10));
+            divider.setLayoutParams(dlp);
+            divider.setBackgroundColor(Color.parseColor("#1A2226"));
+            warpListContainer.addView(divider);
+        }
+    }
+
+    private static String fieldValue(String ini, String key) {
+        if (ini == null) return "";
+        for (String line : ini.split("\r?\n")) {
+            String t = line.trim();
+            int eq = t.indexOf('=');
+            if (eq < 0) continue;
+            if (t.substring(0, eq).trim().equalsIgnoreCase(key)) {
+                return t.substring(eq + 1).trim();
+            }
+        }
+        return "";
+    }
+
+    private static String warpEntryName(String raw) {
+        String addr = fieldValue(raw, "address");
+        String ep = fieldValue(raw, "endpoint");
+        String label = "WARP";
+        if (!addr.isEmpty()) label += " · " + addr;
+        else if (!ep.isEmpty()) label += " · " + ep;
+        return label;
     }
 
     private void generateWarp() {
@@ -500,6 +724,7 @@ public class MainActivity extends Activity {
                 }
                 generatedWarpRaw = outCfg;
                 saveWarp(outCfg);
+                addWarpEntry(outCfg, warpEntryName(outCfg));
                 addConfigItem(new ConfigItem(ConfigItem.TYPE_WARP, "WARP (Cloudflare)", outCfg));
                 refreshWarpUi();
                 warpStatus.setText("ключ готов ✓" + (outErr != null && outErr.contains("встроенный") ? " (встроенный)" : ""));
@@ -544,9 +769,13 @@ public class MainActivity extends Activity {
         if (generatedWarpRaw == null || generatedWarpRaw.trim().isEmpty()) {
             warpConfigPreview.setText("—");
             btnConnectWarp.setEnabled(false);
+            if (warpStatus != null) warpStatus.setText("ключ не сгенерирован");
             return;
         }
         btnConnectWarp.setEnabled(true);
+        if (warpStatus != null && warpStatus.getText().toString().contains("не сгенерирован")) {
+            warpStatus.setText("ключ готов ✓");
+        }
         String endpoint = "?";
         String address = "?";
         for (String line : generatedWarpRaw.split("\r?\n")) {
@@ -600,6 +829,7 @@ public class MainActivity extends Activity {
         i.putExtra(EngineVpnService.EXTRA_SELECTION, pendingSelection);
         startFg(i);
         connecting = true;
+        resetStats();
         lastDetail = "";
         lastNode = "";
         refreshStatus();
@@ -627,6 +857,7 @@ public class MainActivity extends Activity {
         i.putExtra(WarpTunnelService.EXTRA_RAW, pendingRaw);
         startFg(i);
         connecting = true;
+        resetStats();
         lastDetail = "";
         lastNode = "";
         showTab(TAB_VPN);
@@ -653,6 +884,37 @@ public class MainActivity extends Activity {
             if (pendingAction == 1) startEngineNow();
             else if (pendingAction == 2) startWarpNow();
             pendingAction = 0;
+        } else if (requestCode == REQ_WARP_FILE) {
+            if (resultCode != RESULT_OK || data == null || data.getData() == null) return;
+            android.net.Uri uri = data.getData();
+            new Thread(() -> {
+                String raw = null;
+                String err = null;
+                try {
+                    raw = readUriText(uri);
+                    if (raw == null || !ConfigItem.TYPE_WARP.equals(ConfigParser.detect(raw))) {
+                        err = "это не WireGuard/AmneziaWG конфиг";
+                        raw = null;
+                    }
+                } catch (Throwable t) {
+                    err = String.valueOf(t.getMessage());
+                }
+                final String fRaw = raw;
+                final String fErr = err;
+                runOnUiThread(() -> {
+                    if (fRaw == null) {
+                        toast("не удалось загрузить: " + fErr);
+                        return;
+                    }
+                    generatedWarpRaw = fRaw;
+                    saveWarp(fRaw);
+                    addWarpEntry(fRaw, warpEntryName(fRaw));
+                    addConfigItem(new ConfigItem(ConfigItem.TYPE_WARP, "WARP (из файла)", fRaw));
+                    refreshWarpUi();
+                    warpStatus.setText("конфиг загружен из файла ✓");
+                    toast("конфиг из файла добавлен");
+                });
+            }, "warp-file").start();
         } else {
             super.onActivityResult(requestCode, resultCode, data);
         }
@@ -672,8 +934,17 @@ public class MainActivity extends Activity {
         connecting = false;
         lastDetail = "";
         lastNode = "";
+        resetStats();
         appendLog("остановка...");
         refreshStatus();
+    }
+
+    private void resetStats() {
+        statRx = -1;
+        statTx = -1;
+        statPing = -1;
+        statRxTotal = -1;
+        statTxTotal = -1;
     }
 
     private void refreshStatus() {
@@ -689,7 +960,10 @@ public class MainActivity extends Activity {
             powerIcon.setImageResource(R.drawable.power_icon_connected);
             actionPanelLabel.setText("СТАТУС");
             connectionInstruction.setText("Нажмите для отключения");
-            trafficStatsText.setText(lastDetail.isEmpty() ? "соединение активно" : lastDetail);
+            String l1 = Stats.line(statRx, statTx, statPing);
+            String l2 = Stats.total(statRxTotal, statTxTotal);
+            trafficStatsText.setText(l1 + "\n" + l2);
+            exitNodePing.setText(Stats.ping(statPing));
         } else if (busy) {
             statusText.setText("Подключение…");
             statusText.setBackgroundResource(R.drawable.chip_status_on);
@@ -700,6 +974,7 @@ public class MainActivity extends Activity {
             actionPanelLabel.setText("СТАТУС");
             connectionInstruction.setText("идёт подключение...\nподожди несколько секунд");
             trafficStatsText.setText("—");
+            exitNodePing.setText("—");
         } else {
             statusText.setText("Отключено");
             statusText.setBackgroundResource(R.drawable.chip_status_off);
@@ -710,6 +985,7 @@ public class MainActivity extends Activity {
             actionPanelLabel.setText("СТАТУС");
             connectionInstruction.setText("◀ Нажми кнопку слева");
             trafficStatsText.setText("—");
+            exitNodePing.setText("—");
         }
         nodeText.setText(lastNode.isEmpty() ? selectionTitle() : "сервер: " + lastNode);
     }
@@ -814,26 +1090,215 @@ public class MainActivity extends Activity {
         }, "sub").start();
     }
 
-    /* ---------------- служебное ---------------- */
+    /* ---------------- подписки CP-001…CP-064 ---------------- */
+
+    private void setupSubs() {
+        if (btnSubs == null) return;
+        btnSubs.setOnClickListener(v -> loadSubscriptions());
+        btnSubsAll.setOnClickListener(v -> importAllSubs());
+    }
+
+    private String subCode(int n) {
+        return "CP-" + String.format(Locale.ROOT, "%03d", n);
+    }
+
+    private String subUrl(int n) {
+        return SUBS_BASE + String.format(Locale.ROOT, "%03d", n);
+    }
+
+    private JSONObject subsCache() {
+        try {
+            String s = getSharedPreferences(PREFS, MODE_PRIVATE).getString("subs_cache", "");
+            if (s == null || s.isEmpty()) return new JSONObject();
+            return new JSONObject(s);
+        } catch (Exception e) {
+            return new JSONObject();
+        }
+    }
+
+    private volatile boolean subsLoading = false;
+
+    /** проверяем все CP-001…CP-064 и показываем, где сколько конфигов */
+    private void loadSubscriptions() {
+        if (subsLoading) {
+            toast("списки уже проверяются");
+            return;
+        }
+        subsLoading = true;
+        subsStatus.setText("проверка подписок 001…" + SUBS_MAX + "...");
+        btnSubs.setAlpha(0.5f);
+        btnSubsAll.setAlpha(0.5f);
+        new Thread(() -> {
+            JSONObject out = new JSONObject();
+            java.util.concurrent.ExecutorService pool =
+                    java.util.concurrent.Executors.newFixedThreadPool(6);
+            List<java.util.concurrent.Future<?>> futures = new ArrayList<>();
+            for (int n = 1; n <= SUBS_MAX; n++) {
+                final int num = n;
+                futures.add(pool.submit(() -> {
+                    int count = -1;
+                    try {
+                        String body = ConfigParser.httpGet(subUrl(num));
+                        count = ConfigParser.parseMany(body).size();
+                        android.util.Log.i("CPLite/Subs", subCode(num) + " ok len=" + body.length() + " cfgs=" + count);
+                    } catch (Throwable e) {
+                        android.util.Log.w("CPLite/Subs", subCode(num) + " " + e);
+                    }
+                    synchronized (out) {
+                        try {
+                            out.put(subCode(num), count);
+                        } catch (Exception ignored) {
+                        }
+                    }
+                }));
+            }
+            pool.shutdown();
+            try {
+                pool.awaitTermination(180, java.util.concurrent.TimeUnit.SECONDS);
+            } catch (InterruptedException ignored) {
+            }
+            final JSONObject res = out;
+            getSharedPreferences(PREFS, MODE_PRIVATE).edit()
+                    .putString("subs_cache", res.toString()).apply();
+            runOnUiThread(() -> {
+                subsLoading = false;
+                btnSubs.setAlpha(1f);
+                btnSubsAll.setAlpha(1f);
+                renderSubs(res);
+                subsStatus.setText("готово: " + res.length() + " проверено");
+            });
+        }, "subs-check").start();
+    }
+
+    private void renderSubsCache() {
+        renderSubs(subsCache());
+    }
+
+    private void renderSubs(JSONObject cache) {
+        if (subListContainer == null) return;
+        subListContainer.removeAllViews();
+        if (cache.length() == 0) {
+            TextView hint = new TextView(this);
+            hint.setText("нажми «ОБНОВИТЬ», чтобы подтянуть списки");
+            hint.setTextColor(Color.parseColor("#FF6A7278"));
+            hint.setTextSize(11);
+            hint.setTypeface(Typeface.MONOSPACE);
+            hint.setPadding(0, dp(6), 0, dp(6));
+            subListContainer.addView(hint);
+            return;
+        }
+        List<String> codes = new ArrayList<>();
+        for (java.util.Iterator<String> it = cache.keys(); it.hasNext(); ) codes.add(it.next());
+        codes.sort(String::compareTo);
+        for (final String code : codes) {
+            int count = cache.optInt(code, -1);
+            LinearLayout row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            row.setLayoutParams(new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+            row.setPadding(dp(10), dp(9), dp(10), dp(9));
+            row.setBackgroundResource(R.drawable.mode_tile_bg);
+            row.setClickable(true);
+            row.setFocusable(true);
+
+            TextView name = new TextView(this);
+            name.setLayoutParams(new LinearLayout.LayoutParams(0,
+                    ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+            name.setText(code);
+            name.setTextColor(Color.parseColor("#FFE8F4F6"));
+            name.setTextSize(13);
+            name.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+            row.addView(name);
+
+            TextView cnt = new TextView(this);
+            cnt.setText(count < 0 ? "нет ответа" : (count == 0 ? "пусто" : count + " конфигов"));
+            cnt.setTextColor(Color.parseColor(count < 0 ? "#FFB09090" : "#FF9EB8BE"));
+            cnt.setTextSize(11);
+            cnt.setTypeface(Typeface.MONOSPACE);
+            row.addView(cnt);
+
+            if (count > 0) {
+                row.setOnClickListener(v -> importSub(code));
+            }
+            subListContainer.addView(row);
+        }
+    }
+
+    private void importSub(final String code) {
+        toast("загрузка " + code + "...");
+        new Thread(() -> {
+            int added = 0;
+            String err = null;
+            try {
+                String body = ConfigParser.httpGet(SUBS_BASE + code.substring("CP-".length()));
+                added = appendConfigs(ConfigParser.parseMany(body));
+            } catch (Throwable t) {
+                err = String.valueOf(t.getMessage());
+            }
+            final int n = added;
+            final String e = err;
+            runOnUiThread(() -> {
+                if (e != null) toast(code + ": " + e);
+                else toast(code + ": +" + n + " конфигов");
+                refreshStatus();
+            });
+        }, "sub-import").start();
+    }
+
+    private void importAllSubs() {
+        JSONObject cache = subsCache();
+        if (cache.length() == 0) {
+            toast("сначала нажми «ОБНОВИТЬ»");
+            return;
+        }
+        toast("импорт всех живых подписок...");
+        new Thread(() -> {
+            int total = 0;
+            int failed = 0;
+            List<String> codes = new ArrayList<>();
+            for (java.util.Iterator<String> it = cache.keys(); it.hasNext(); ) codes.add(it.next());
+            codes.sort(String::compareTo);
+            for (String code : codes) {
+                if (cache.optInt(code, -1) <= 0) continue;
+                try {
+                    String body = ConfigParser.httpGet(SUBS_BASE + code.substring("CP-".length()));
+                    total += appendConfigs(ConfigParser.parseMany(body));
+                } catch (Throwable t) {
+                    failed++;
+                }
+            }
+            final int n = total;
+            final int f = failed;
+            runOnUiThread(() -> {
+                toast("импортировано: " + n + " конфигов" + (f > 0 ? " (ошибок: " + f + ")" : ""));
+                refreshStatus();
+            });
+        }, "subs-import-all").start();
+    }
+
+    /** добавляет конфиги без дублей, возвращает сколько реально добавилось */
+    private synchronized int appendConfigs(List<ConfigItem> got) {
+        if (got == null || got.isEmpty()) return 0;
+        java.util.Set<String> have = new java.util.HashSet<>();
+        for (ConfigItem it : items) have.add(it.raw);
+        int added = 0;
+        for (ConfigItem it : got) {
+            if (items.size() >= 5000) break;
+            if (!have.add(it.raw)) continue;
+            items.add(it);
+            added++;
+        }
+        if (added > 0) {
+            Store.save(this, items);
+            runOnUiThread(() -> adapter.notifyDataSetChanged());
+        }
+        return added;
+    }
+
 
     private void selfTest() {
-        new Thread(() -> {
-            String awg;
-            try {
-                awg = org.amnezia.awg.GoBackend.awgVersion();
-            } catch (Throwable t) {
-                awg = "FAIL " + t;
-            }
-            String hev;
-            try {
-                io.github.romanvht.byedpi.core.TProxyService.TProxyGetStats();
-                hev = "ok";
-            } catch (Throwable t) {
-                hev = "FAIL " + t;
-            }
-            final String msg = "awg: " + awg + " | hev: " + hev;
-            runOnUiThread(() -> appendLog(msg));
-        }, "selftest").start();
+        // нативные пробы из UI небезопасны: движок и hev трогаем только из сервиса
+        appendLog("интерфейс готов");
     }
 
     private void appendLog(String msg) {

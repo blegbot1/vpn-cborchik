@@ -35,6 +35,7 @@ public class WarpTunnelService extends VpnService {
     /** сериализует все нативные вызовы awg (turnOn/getConfig/turnOff) — иначе use-after-free. */
     private final Object nativeLock = new Object();
     private volatile boolean monitorStop;
+    private volatile long lastPing = -1;
 
     public static boolean isRunning() {
         return running;
@@ -62,16 +63,22 @@ public class WarpTunnelService extends VpnService {
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
         String action = intent == null ? null : intent.getAction();
-        if (ACTION_STOP.equals(action)) {
+        if (ACTION_STOP.equals(action) || intent == null) {
             stopTunnel();
             try { stopForeground(STOP_FOREGROUND_REMOVE); } catch (Throwable ignored) { }
             stopSelf();
             return START_NOT_STICKY;
         }
 
+        // повторный старт поверх активного туннеля — сначала снять старый
+        if (running) {
+            stopTunnel();
+        }
+        monitorStop = false;
+
         startForeground(NOTIF_ID, notification("подключение..."));
 
-        final String raw = intent == null ? null : intent.getStringExtra(EXTRA_RAW);
+        final String raw = intent.getStringExtra(EXTRA_RAW);
         if (raw == null || raw.trim().isEmpty()) {
             // нет конфига — берём встроенный WARP-пример
             String def = loadDefault();
@@ -82,12 +89,12 @@ public class WarpTunnelService extends VpnService {
             }
             worker = new Thread(() -> runTunnel(def), "awg-tunnel");
             worker.start();
-            return START_STICKY;
+            return START_NOT_STICKY;
         }
 
         worker = new Thread(() -> runTunnel(raw), "awg-tunnel");
         worker.start();
-        return START_STICKY;
+        return START_NOT_STICKY;
     }
 
     private String loadDefault() {
@@ -103,7 +110,6 @@ public class WarpTunnelService extends VpnService {
     }
 
     private void runTunnel(String raw) {
-        monitorStop = false;
         try {
             WarpConfig cfg = WarpConfig.parse(raw);
             Log.i(TAG, "awg version " + GoBackend.awgVersion());
@@ -153,10 +159,12 @@ public class WarpTunnelService extends VpnService {
 
                 int h;
                 synchronized (nativeLock) {
+                    if (monitorStop) throw new IllegalStateException("остановлено");
                     h = GoBackend.awgTurnOn("warp", fd, ini, getDataDir().getAbsolutePath());
                 }
                 try { t.close(); } catch (Throwable ignored) { }
                 if (h < 0) {
+                    try { ParcelFileDescriptor.adoptFd(fd).close(); } catch (Throwable ignored) { }
                     lastErr = "awgTurnOn код " + h;
                     continue;
                 }
@@ -171,7 +179,10 @@ public class WarpTunnelService extends VpnService {
                 }
                 Log.w(TAG, "no handshake on port " + port + ", next");
                 synchronized (nativeLock) {
-                    try { GoBackend.awgTurnOff(h); } catch (Throwable ignored) { }
+                    // если stopTunnel уже выключил туннель — второй turnOff = SIGSEGV
+                    if (!monitorStop) {
+                        try { GoBackend.awgTurnOff(h); } catch (Throwable ignored) { }
+                    }
                 }
             }
 
@@ -264,27 +275,75 @@ public class WarpTunnelService extends VpnService {
         return String.join("\n", lines);
     }
 
-    /** диагностика: раз в 3с пишем в logcat состояние UAPI (handshake/rx/tx). */
+    /**
+     * Живая статистика: раз в секунду читаем UAPI (rx/tx/handshake),
+     * каждые 5 секунд меряем пинг, обновляем уведомление и UI.
+     */
     private void startMonitor(final int h) {
         monitorStop = false;
         Thread t = new Thread(() -> {
-            for (int i = 0; i < 20; i++) {
-                try { Thread.sleep(3000); } catch (InterruptedException e) { return; }
+            long prevRx = -1;
+            long prevTx = -1;
+            long prevAt = 0;
+            int tick = 0;
+            while (!monitorStop && running && handle == h) {
+                try { Thread.sleep(1000); } catch (InterruptedException e) { return; }
                 if (monitorStop || !running || handle != h) return;
+                Stats.Uapi u;
                 try {
                     String cfg;
                     synchronized (nativeLock) {
                         if (monitorStop || !running || handle != h) return;
                         cfg = GoBackend.awgGetConfig(h);
                     }
-                    Log.i(TAG, "uapi: " + (cfg == null ? "null" : cfg.replace("\n", " | ")));
+                    u = Stats.parseUapi(cfg);
                 } catch (Throwable e) {
                     Log.w(TAG, "uapi failed: " + e);
+                    continue;
+                }
+
+                long now = System.currentTimeMillis();
+                long rxSpeed = -1;
+                long txSpeed = -1;
+                if (prevRx >= 0 && prevAt > 0 && now > prevAt) {
+                    double dt = (now - prevAt) / 1000.0;
+                    long drx = u.rx - prevRx;
+                    long dtx = u.tx - prevTx;
+                    if (drx >= 0) rxSpeed = (long) (drx / dt);
+                    if (dtx >= 0) txSpeed = (long) (dtx / dt);
+                }
+                prevRx = u.rx;
+                prevTx = u.tx;
+                prevAt = now;
+
+                if (tick++ % 5 == 0) {
+                    lastPing = Stats.pingTcp("1.1.1.1", 443, 2500);
+                }
+
+                if (tick % 2 == 0) {
+                    updateNotification(Stats.line(rxSpeed, txSpeed, lastPing)
+                            + "\n" + Stats.total(u.rx, u.tx));
+                }
+                broadcastStats(rxSpeed, txSpeed, lastPing, u.rx, u.tx);
+
+                if (tick % 30 == 0) {
+                    Log.i(TAG, "uapi: " + (u.rx + "/" + u.tx + " hs=" + u.handshakeSec + " " + u.endpoint));
                 }
             }
         }, "awg-monitor");
         t.setDaemon(true);
         t.start();
+    }
+
+    private void broadcastStats(long rx, long tx, long ping, long rxTotal, long txTotal) {
+        Intent i = new Intent(MainActivity.ACTION_STATS);
+        i.setPackage(getPackageName());
+        i.putExtra(MainActivity.EXTRA_RX, rx);
+        i.putExtra(MainActivity.EXTRA_TX, tx);
+        i.putExtra(MainActivity.EXTRA_PING, ping);
+        i.putExtra(MainActivity.EXTRA_RX_TOTAL, rxTotal);
+        i.putExtra(MainActivity.EXTRA_TX_TOTAL, txTotal);
+        sendBroadcast(i);
     }
 
     private void stopTunnel() {
@@ -401,11 +460,23 @@ public class WarpTunnelService extends VpnService {
         Notification.Builder b = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
                 ? new Notification.Builder(this, CHANNEL)
                 : new Notification.Builder(this);
-        return b.setContentTitle("КИБЕРПОРТАЛ LITE")
-                .setContentText(text)
+        String line1 = text;
+        String line2 = null;
+        int nl = text == null ? -1 : text.indexOf('\n');
+        if (nl >= 0) {
+            line1 = text.substring(0, nl);
+            line2 = text.substring(nl + 1);
+        }
+        b.setContentTitle("КИБЕРПОРТАЛ LITE")
+                .setContentText(line1)
                 .setSmallIcon(R.drawable.ic_stat)
                 .setContentIntent(pi)
                 .setOngoing(true)
-                .build();
+                .setOnlyAlertOnce(true);
+        if (line2 != null) {
+            b.setSubText(line2)
+                    .setStyle(new Notification.BigTextStyle().bigText(line1 + " · " + line2));
+        }
+        return b.build();
     }
 }
