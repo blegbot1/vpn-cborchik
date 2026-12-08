@@ -156,8 +156,8 @@
 
                     <com.cybportal.bs.ConnectRingView
                         android:id="@+id/connect_ring"
-                        android:layout_width="140dp"
-                        android:layout_height="140dp"
+                        android:layout_width="124dp"
+                        android:layout_height="124dp"
                         android:layout_gravity="center" />
                 </FrameLayout>
             </FrameLayout>

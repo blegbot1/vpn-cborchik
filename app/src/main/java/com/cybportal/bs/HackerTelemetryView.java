@@ -22,6 +22,8 @@ import java.util.Random;
  */
 public class HackerTelemetryView extends View implements Runnable {
 
+    private final FrameGate gate = new FrameGate(20);
+
     private final Paint bg = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint line = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint text = new Paint(Paint.ANTI_ALIAS_FLAG);
@@ -222,6 +224,10 @@ public class HackerTelemetryView extends View implements Runnable {
     @Override
     public void run() {
         if (!isShown() || getWindowVisibility() != View.VISIBLE) return;
+        if (!gate.tick()) {
+            postOnAnimation(this);
+            return;
+        }
         invalidate();
         postOnAnimation(this);
     }

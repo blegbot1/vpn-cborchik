@@ -17,6 +17,8 @@ import android.view.View;
  */
 public class TrafficGraphView extends View implements Runnable {
 
+    private final FrameGate gate = new FrameGate(20);
+
     private static final int N = 48;
     private static final int RX_COLOR = 0xFF4BFFD8;
     private static final int TX_COLOR = 0xFF8A7BFF;
@@ -215,6 +217,10 @@ public class TrafficGraphView extends View implements Runnable {
     @Override
     public void run() {
         if (!isShown() || getWindowVisibility() != View.VISIBLE) return;
+        if (!gate.tick()) {
+            postOnAnimation(this);
+            return;
+        }
         invalidate();
         postOnAnimation(this);
     }

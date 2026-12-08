@@ -33,10 +33,13 @@ public class WarpTunnelService extends VpnService {
     private ParcelFileDescriptor tun;
     private volatile int handle = -1;
     /** сериализует все нативные вызовы awg (turnOn/getConfig/turnOff) — иначе use-after-free. */
-    private final Object nativeLock = new Object();
+    /** lock общий на процесс: libam-go один, экземпляров сервиса при рестарте может быть два */
+    private static final Object nativeLock = new Object();
     private volatile boolean monitorStop;
     /** номер запуска: старый worker обязан умереть, даже если monitorStop сброшен. */
-    private volatile long runGen;
+    private static volatile long runGen;
+    /** какой запуск принадлежит этому экземпляру сервиса (0 — нет активного) */
+    private volatile long myGen;
     private volatile long lastPing = -1;
     /** локальный WARP-релей (подставляет reserved из client_id), если нужен. */
     private volatile WarpRelay relay;
@@ -82,6 +85,7 @@ public class WarpTunnelService extends VpnService {
         }
         monitorStop = false;
         final long gen = ++runGen;
+        myGen = gen;
 
         startForeground(NOTIF_ID, notification("подключение..."));
 
@@ -182,9 +186,19 @@ public class WarpTunnelService extends VpnService {
                 int fd = t.detachFd();
 
                 int h;
-                synchronized (nativeLock) {
-                    if (gen != runGen || monitorStop) throw new IllegalStateException("остановлено");
-                    h = GoBackend.awgTurnOn("warp", fd, ini, getDataDir().getAbsolutePath());
+                boolean adopted = false;
+                try {
+                    synchronized (nativeLock) {
+                        if (gen != runGen || monitorStop) throw new IllegalStateException("остановлено");
+                        h = GoBackend.awgTurnOn("warp", fd, ini, getDataDir().getAbsolutePath());
+                        adopted = true;
+                    }
+                } finally {
+                    if (!adopted) {
+                        // дескриптор уже выдернут из ParcelFileDescriptor — закрываем сами,
+                        // иначе после серии реконнектов упираемся в лимит fd и падаем
+                        try { ParcelFileDescriptor.adoptFd(fd).close(); } catch (Throwable ignored) { }
+                    }
                 }
                 try { t.close(); } catch (Throwable ignored) { }
                 if (h < 0) {
@@ -228,10 +242,21 @@ public class WarpTunnelService extends VpnService {
             }
 
             handle = good;
+            if (gen != runGen || monitorStop) {
+                // между проверкой и публикацией успели нажать «стоп»/переподключиться
+                synchronized (nativeLock) {
+                    try { GoBackend.awgTurnOff(good); } catch (Throwable ignored) { }
+                }
+                WarpRelay rr = relay;
+                relay = null;
+                displayEndpoint = "";
+                if (rr != null) rr.close();
+                return;
+            }
             running = true;
             updateNotification("подключено");
             broadcast("статус: подключено (warp/amneziawg)");
-            startMonitor(good);
+            startMonitor(good, gen);
         } catch (Throwable t) {
             Log.e(TAG, "start failed", t);
             if (gen != runGen) {
@@ -396,21 +421,21 @@ public class WarpTunnelService extends VpnService {
      * Живая статистика: раз в секунду читаем UAPI (rx/tx/handshake),
      * каждые 5 секунд меряем пинг, обновляем уведомление и UI.
      */
-    private void startMonitor(final int h) {
+    private void startMonitor(final int h, final long gen) {
         monitorStop = false;
         Thread t = new Thread(() -> {
             long prevRx = -1;
             long prevTx = -1;
             long prevAt = 0;
             int tick = 0;
-            while (!monitorStop && running && handle == h) {
+            while (!monitorStop && running && handle == h && gen == runGen) {
                 try { Thread.sleep(1000); } catch (InterruptedException e) { return; }
-                if (monitorStop || !running || handle != h) return;
+                if (monitorStop || !running || handle != h || gen != runGen) return;
                 Stats.Uapi u;
                 try {
                     String cfg;
                     synchronized (nativeLock) {
-                        if (monitorStop || !running || handle != h) return;
+                        if (monitorStop || !running || handle != h || gen != runGen) return;
                         cfg = GoBackend.awgGetConfig(h);
                     }
                     u = Stats.parseUapi(cfg);
@@ -470,7 +495,11 @@ public class WarpTunnelService extends VpnService {
 
     private void stopTunnel() {
         monitorStop = true;
-        runGen++;
+        // отменяем только свою сессию: если сервис уже пересоздан и живёт новый
+        // запуск, старый onDestroy не имеет права его убивать
+        long mine = myGen;
+        myGen = 0;
+        if (mine != 0 && mine == runGen) runGen++;
         running = false;
         WarpRelay r = relay;
         relay = null;

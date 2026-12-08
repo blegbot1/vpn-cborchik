@@ -20,6 +20,8 @@ import android.view.View;
  */
 public class ConnectRingView extends View implements Runnable {
 
+    private final FrameGate gate = new FrameGate(40);
+
     public static final int IDLE = 0;
     public static final int CONNECTING = 1;
     public static final int CONNECTED = 2;
@@ -87,6 +89,10 @@ public class ConnectRingView extends View implements Runnable {
     @Override
     public void run() {
         if (state == IDLE || !isShown() || getWindowVisibility() != View.VISIBLE) return;
+        if (!gate.tick()) {
+            postOnAnimation(this);
+            return;
+        }
         invalidate();
         postOnAnimation(this);
     }
@@ -114,8 +120,9 @@ public class ConnectRingView extends View implements Runnable {
 
         float cx = w / 2f;
         float cy = h / 2f;
-        float r = Math.min(w, h) * 0.455f;
-        float stroke = Math.max(2.2f * density, Math.min(w, h) * 0.028f);
+        float stroke = Math.max(2.4f * density, Math.min(w, h) * 0.023f);
+        // контур ровно по краю кнопки: внешняя кромка штриха = край view
+        float r = Math.min(w, h) * 0.5f - stroke * 0.5f - density;
         oval.set(cx - r, cy - r, cx + r, cy + r);
 
         // лёгкая дорожка, чтобы кольцо читалось и на тёмном фоне

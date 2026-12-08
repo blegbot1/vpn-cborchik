@@ -23,6 +23,8 @@ import java.util.Random;
  */
 public class ModMatrixBg extends View implements Runnable {
 
+    private final FrameGate bgGate = new FrameGate(30);
+
     private static final String GLYPHS =
             "01ｱｲｳｴｵｶｷｸｹｺｻｼｽｾｿﾀﾁﾂﾃﾄﾅﾆﾇﾈﾉﾊﾋﾌﾍﾎﾏﾐﾑﾒﾓﾔﾕﾖﾗﾘﾙﾚﾛﾜﾝABCDEF<>{}[]#$%&*+/=";
 
@@ -300,6 +302,10 @@ public class ModMatrixBg extends View implements Runnable {
     @Override
     public void run() {
         if (!isShown() || getWindowVisibility() != View.VISIBLE) return;
+        if (!bgGate.tick()) {
+            postOnAnimation(this);
+            return;
+        }
         invalidate();
         postOnAnimation(this);
     }

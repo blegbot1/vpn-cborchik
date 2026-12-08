@@ -17,6 +17,8 @@ import android.view.View;
  */
 public class NeonEdgeView extends View implements Runnable {
 
+    private final FrameGate gate = new FrameGate(30);
+
     private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint glow = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final RectF rect = new RectF();
@@ -70,6 +72,10 @@ public class NeonEdgeView extends View implements Runnable {
     @Override
     public void run() {
         if (!active || getWindowToken() == null || getVisibility() != View.VISIBLE) return;
+        if (!gate.tick()) {
+            postOnAnimation(this);
+            return;
+        }
         invalidate();
         postOnAnimation(this);
     }

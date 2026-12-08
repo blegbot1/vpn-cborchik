@@ -98,6 +98,7 @@ public class MainActivity extends Activity {
             java.util.Collections.synchronizedMap(new LinkedHashMap<>());
     private boolean pinging = false;
     private int selected = 0;
+    private boolean extraPicked = false;
 
     /* nav */
     private LinearLayout[] screens;
@@ -175,6 +176,7 @@ public class MainActivity extends Activity {
     private long statPing = -1;
     private long statRxTotal = -1;
     private long statTxTotal = -1;
+    private int lastVisualState = -1;
 
     /* телеметрия сессии */
     private TextView sessionState;
@@ -557,6 +559,7 @@ public class MainActivity extends Activity {
     }
 
     private void selectServerAndConnect(String code) {
+        extraPicked = false;
         selection = code;
         getSharedPreferences(PREFS, MODE_PRIVATE).edit().putString("server_selection", code).apply();
         refreshSelectionUi();
@@ -857,6 +860,7 @@ public class MainActivity extends Activity {
     /** Переключение выбранной строки без пересборки списка. */
     private void selectExtra(int index) {
         if (index < 0 || index >= items.size()) return;
+        extraPicked = true;
         ConfigItem prev = (selected >= 0 && selected < items.size()) ? items.get(selected) : null;
         selected = index;
         if (prev != null) {
@@ -1574,6 +1578,15 @@ public class MainActivity extends Activity {
             stopAll();
             return;
         }
+        if (extraPicked && selected >= 0 && selected < items.size()) {
+            ConfigItem it = items.get(selected);
+            if (ConfigItem.TYPE_WARP.equals(it.type)) {
+                connectWarp(it.raw);
+                return;
+            }
+            toast("движок не умеет " + itemProtocol(it) + " — выбери WARP или страну");
+            return;
+        }
         startEngine(selection);
     }
 
@@ -1775,39 +1788,48 @@ public class MainActivity extends Activity {
     private void refreshStatus() {
         boolean on = WarpTunnelService.isRunning() || EngineVpnService.isRunning();
         boolean busy = connecting && !on;
+        int visual = on ? 2 : (busy ? 1 : 0);
+        boolean repaint = visual != lastVisualState;
+        lastVisualState = visual;
 
         if (on) {
             statusText.setText("Подключено");
-            statusText.setBackgroundResource(R.drawable.chip_status_on);
-            vpnCard.setBackgroundResource(R.drawable.vpn_card_background_connected);
-            outerCircle.setImageResource(R.drawable.outer_circle_background_connected);
-            middleCircle.setImageResource(R.drawable.middle_circle_background_connected);
-            powerIcon.setImageResource(R.drawable.power_icon_connected);
             connectionInstruction.setText("Нажмите для отключения");
             String l1 = Stats.line(statRx, statTx, statPing);
             String l2 = Stats.total(statRxTotal, statTxTotal);
             trafficStatsText.setText(l1 + "\n" + l2);
             exitNodePing.setText(Stats.ping(statPing));
+            if (repaint) {
+                statusText.setBackgroundResource(R.drawable.chip_status_on);
+                vpnCard.setBackgroundResource(R.drawable.vpn_card_background_connected);
+                outerCircle.setImageResource(R.drawable.outer_circle_background_connected);
+                middleCircle.setImageResource(R.drawable.middle_circle_background_connected);
+                powerIcon.setImageResource(R.drawable.power_icon_connected);
+            }
         } else if (busy) {
             statusText.setText("Подключение…");
-            statusText.setBackgroundResource(R.drawable.chip_status_on);
-            vpnCard.setBackgroundResource(R.drawable.vpn_card_background_connecting);
-            outerCircle.setImageResource(R.drawable.outer_circle_background_connecting);
-            middleCircle.setImageResource(R.drawable.middle_circle_background_connecting);
-            powerIcon.setImageResource(R.drawable.power_icon_disconnected);
             connectionInstruction.setText("устанавливаю защищённый канал...");
             trafficStatsText.setText("—");
             exitNodePing.setText("—");
+            if (repaint) {
+                statusText.setBackgroundResource(R.drawable.chip_status_on);
+                vpnCard.setBackgroundResource(R.drawable.vpn_card_background_connecting);
+                outerCircle.setImageResource(R.drawable.outer_circle_background_connecting);
+                middleCircle.setImageResource(R.drawable.middle_circle_background_connecting);
+                powerIcon.setImageResource(R.drawable.power_icon_disconnected);
+            }
         } else {
             statusText.setText("Отключено");
-            statusText.setBackgroundResource(R.drawable.chip_status_off);
-            vpnCard.setBackgroundResource(R.drawable.vpn_card_background_disconnected);
-            outerCircle.setImageResource(R.drawable.outer_circle_background_disconnected);
-            middleCircle.setImageResource(R.drawable.middle_circle_background_disconnected);
-            powerIcon.setImageResource(R.drawable.power_icon_disconnected);
             connectionInstruction.setText("нажми кнопку, чтобы подключиться");
             trafficStatsText.setText("—");
             exitNodePing.setText("—");
+            if (repaint) {
+                statusText.setBackgroundResource(R.drawable.chip_status_off);
+                vpnCard.setBackgroundResource(R.drawable.vpn_card_background_disconnected);
+                outerCircle.setImageResource(R.drawable.outer_circle_background_disconnected);
+                middleCircle.setImageResource(R.drawable.middle_circle_background_disconnected);
+                powerIcon.setImageResource(R.drawable.power_icon_disconnected);
+            }
         }
         if (WarpTunnelService.isRunning() || (busy && warpMode)) {
             nodeText.setText("WARP");
@@ -2086,6 +2108,7 @@ public class MainActivity extends Activity {
         if (brandGlow != null) brandGlow.cancel();
         if (orbitRing != null) orbitRing.setActive(false);
         if (neonEdge != null) neonEdge.setActive(false);
+        if (connectRing != null) connectRing.setState(ConnectRingView.IDLE);
         ambientRunning = false;
         resetAmbientViews();
         super.onPause();
