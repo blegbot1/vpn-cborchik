@@ -26,7 +26,7 @@ import go.Seq;
 import io.github.romanvht.byedpi.core.TProxyService;
 
 /**
- * Подключение к серверам КИБЕРПОРТАЛ через их же движок libgojni.so.
+ * Подключение к серверам через встроенный движок libgojni.so.
  * VpnService TUN -> hev-socks5-tunnel -> 127.0.0.1:<port из Gfvpnclient.start()>.
  */
 public class EngineVpnService extends VpnService {
@@ -120,7 +120,7 @@ public class EngineVpnService extends VpnService {
     private void runEngine(String selection, String transport) {
         try {
             Builder b = new Builder();
-            b.setSession("КИБЕРПОРТАЛ LITE");
+            b.setSession("vpn-cborchik");
             b.setBlocking(false);
             b.setMtu(MTU);
             b.addAddress(TUN_ADDR, TUN_PREFIX);
@@ -218,7 +218,7 @@ public class EngineVpnService extends VpnService {
             socksPort = port;
             running = true;
             updateNotification("подключено");
-            broadcast("статус: подключено (сервера КИБЕРПОРТАЛ, порт " + port + ")");
+            broadcast("статус: подключено (vpn-cborchik, порт " + port + ")");
             startStats(port);
         } catch (Throwable t) {
             Log.e(TAG, "start failed", t);
@@ -280,8 +280,7 @@ public class EngineVpnService extends VpnService {
                     // зато не дёргаем SOCKS-порт движка лишними коннектами
                     ping = Stats.pingTcp("1.1.1.1", 443, 2500);
                 }
-                updateNotification(Stats.line(rxSpeed, txSpeed, ping)
-                        + "\n" + Stats.total(rx, tx));
+                updateNotification(Stats.line(rxSpeed, txSpeed, ping));
                 broadcastStats(rxSpeed, txSpeed, ping, rx, tx);
             }
         }, "engine-stats");
@@ -404,16 +403,14 @@ public class EngineVpnService extends VpnService {
             line1 = text.substring(0, nl);
             line2 = text.substring(nl + 1);
         }
-        b.setContentTitle("КИБЕРПОРТАЛ LITE")
-                .setContentText(line1)
+        // одна строка без BigTextStyle: раньше текст дублировался в развёрнутом виде
+        b.setContentTitle("vpn-cborchik")
+                .setContentText(line2 == null ? line1 : line1 + "   " + line2)
                 .setSmallIcon(R.drawable.ic_stat)
                 .setContentIntent(pi)
                 .setOngoing(true)
-                .setOnlyAlertOnce(true);
-        if (line2 != null) {
-            b.setSubText(line2)
-                    .setStyle(new Notification.BigTextStyle().bigText(line1 + " · " + line2));
-        }
+                .setOnlyAlertOnce(true)
+                .setShowWhen(false);
         return b.build();
     }
 

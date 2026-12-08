@@ -69,6 +69,14 @@ public class MainActivity extends Activity {
     private static final int SUBS_MAX = 44;
     private static final int REQ_WARP_FILE = 91;
 
+    private static final String[] WARP_COUNTRIES = {
+            "DE", "US", "GB", "NL", "FR", "JP", "SG", "TR", "PL", "FI", "SE"
+    };
+    private static final String[] WARP_COUNTRY_NAMES = {
+            "Германия", "США", "Британия", "Нидерланды", "Франция",
+            "Япония", "Сингапур", "Турция", "Польша", "Финляндия", "Швеция"
+    };
+
     private static final int TAB_VPN = 0;
     private static final int TAB_SERVERS = 1;
     private static final int TAB_WARP = 2;
@@ -123,7 +131,10 @@ public class MainActivity extends Activity {
     private ButtonLike btnConnectWarp;
     private ButtonLike btnWarpImport;
     private LinearLayout warpListContainer;
+    private LinearLayout warpCountryRow;
     private String generatedWarpRaw = null;
+    private String warpCountry = "random";
+    private boolean warpMode = false;
 
     /* subscriptions */
     private TextView btnSubs;
@@ -172,6 +183,7 @@ public class MainActivity extends Activity {
             if (msg.contains("подключено") || msg.contains("отключено") || msg.startsWith("ошибка")) {
                 connecting = false;
             }
+            if (msg.startsWith("ошибка")) warpMode = false;
             appendLog(msg);
             refreshStatus();
         }
@@ -229,6 +241,7 @@ public class MainActivity extends Activity {
         btnConnectWarp = new ButtonLike((TextView) findViewById(R.id.btn_connect_warp));
         btnWarpImport = new ButtonLike((TextView) findViewById(R.id.btn_warp_import));
         warpListContainer = findViewById(R.id.warp_list_container);
+        warpCountryRow = findViewById(R.id.warp_country_row);
 
         btnSubs = findViewById(R.id.btn_subs);
         btnSubsAll = findViewById(R.id.btn_subs_all);
@@ -310,6 +323,28 @@ public class MainActivity extends Activity {
         }
 
         handleIntent(getIntent());
+        playBootAnimation();
+    }
+
+    /** Заставка запуска: boot-оверлей гаснет, интерфейс мягко проявляется. */
+    private void playBootAnimation() {
+        final View boot = findViewById(R.id.boot_overlay);
+        final View root = findViewById(R.id.app_root);
+        if (root != null) {
+            root.setAlpha(0f);
+            root.setScaleX(0.985f);
+            root.setScaleY(0.985f);
+        }
+        if (boot != null) {
+            boot.postDelayed(() -> boot.animate().alpha(0f).setDuration(460)
+                    .setInterpolator(new AccelerateDecelerateInterpolator())
+                    .withEndAction(() -> boot.setVisibility(View.GONE)).start(), 1780L);
+        }
+        if (root != null) {
+            root.animate().alpha(1f).scaleX(1f).scaleY(1f)
+                    .setStartDelay(1000L).setDuration(620L)
+                    .setInterpolator(new AccelerateDecelerateInterpolator()).start();
+        }
     }
 
     /* ---------------- навигация ---------------- */
@@ -617,6 +652,7 @@ public class MainActivity extends Activity {
     /* ---------------- WARP ---------------- */
 
     private void setupWarp() {
+        setupWarpCountries();
         btnGenWarp.setOnClickListener(v -> generateWarp());
         btnConnectWarp.setOnClickListener(v -> {
             if (generatedWarpRaw == null || generatedWarpRaw.trim().isEmpty()) {
@@ -626,6 +662,64 @@ public class MainActivity extends Activity {
             connectWarp(generatedWarpRaw);
         });
         btnWarpImport.setOnClickListener(v -> pickWarpFile());
+    }
+
+    /* ---- выбор страны для генерации WARP ---- */
+
+    private void setupWarpCountries() {
+        if (warpCountryRow == null) return;
+        warpCountry = getSharedPreferences(PREFS, MODE_PRIVATE)
+                .getString("warp_country", "random");
+        warpCountryRow.removeAllViews();
+        addWarpCountryChip("random", "🎲 РАЗНЫЕ");
+        for (int i = 0; i < WARP_COUNTRIES.length; i++) {
+            String code = WARP_COUNTRIES[i];
+            addWarpCountryChip(code, countryFlag(code) + " " + WARP_COUNTRY_NAMES[i]);
+        }
+        refreshWarpCountryChips();
+    }
+
+    private void addWarpCountryChip(final String code, String label) {
+        TextView chip = new TextView(this);
+        chip.setText(label);
+        chip.setTextSize(10);
+        chip.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+        chip.setGravity(Gravity.CENTER);
+        chip.setPadding(dp(10), dp(6), dp(10), dp(6));
+        chip.setBackgroundResource(R.drawable.settings_dns_chip);
+        chip.setClickable(true);
+        chip.setFocusable(true);
+        chip.setTag(code);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.setMarginEnd(dp(6));
+        chip.setLayoutParams(lp);
+        chip.setOnClickListener(v -> {
+            warpCountry = code;
+            getSharedPreferences(PREFS, MODE_PRIVATE).edit()
+                    .putString("warp_country", code).apply();
+            refreshWarpCountryChips();
+        });
+        warpCountryRow.addView(chip);
+    }
+
+    private void refreshWarpCountryChips() {
+        if (warpCountryRow == null) return;
+        for (int i = 0; i < warpCountryRow.getChildCount(); i++) {
+            View v = warpCountryRow.getChildAt(i);
+            if (!(v instanceof TextView)) continue;
+            TextView chip = (TextView) v;
+            boolean on = String.valueOf(chip.getTag()).equals(warpCountry);
+            chip.setSelected(on);
+            chip.setTextColor(Color.parseColor(on ? "#FF7CFFE2" : "#FF7A9098"));
+        }
+    }
+
+    private static String warpCountryName(String code) {
+        for (int i = 0; i < WARP_COUNTRIES.length; i++) {
+            if (WARP_COUNTRIES[i].equals(code)) return WARP_COUNTRY_NAMES[i];
+        }
+        return code;
     }
 
     /** WARP/AWG-конфиг загружается только из файла — без ручного ввода. */
@@ -816,12 +910,15 @@ public class MainActivity extends Activity {
 
     private void generateWarp() {
         btnGenWarp.setEnabled(false);
-        warpStatus.setText("генерация ключа...");
+        final String want = "random".equals(warpCountry)
+                ? WARP_COUNTRIES[new Random().nextInt(WARP_COUNTRIES.length)]
+                : warpCountry;
+        warpStatus.setText("генерация ключа · " + countryFlag(want) + " " + warpCountryName(want) + "...");
         new Thread(() -> {
             String cfg = null;
             String err = null;
             try {
-                cfg = fetchWarpConfig();
+                cfg = fetchWarpConfig(want);
             } catch (Throwable t) {
                 err = String.valueOf(t.getMessage());
             }
@@ -833,6 +930,7 @@ public class MainActivity extends Activity {
                 } catch (Throwable ignored) {
                 }
             }
+            if (cfg != null) cfg = stampWarpCountry(cfg, want);
             final String outCfg = cfg;
             final String outErr = err;
             runOnUiThread(() -> {
@@ -841,19 +939,27 @@ public class MainActivity extends Activity {
                     warpStatus.setText("не удалось сгенерировать" + (outErr != null ? ": " + outErr : ""));
                     return;
                 }
+                String label = "WARP · " + countryFlag(want) + " " + warpCountryName(want);
                 generatedWarpRaw = outCfg;
                 saveWarp(outCfg);
-                addWarpEntry(outCfg, warpEntryName(outCfg));
-                addConfigItem(new ConfigItem(ConfigItem.TYPE_WARP, "WARP (Cloudflare)", outCfg));
+                addWarpEntry(outCfg, label);
+                addConfigItem(new ConfigItem(ConfigItem.TYPE_WARP, label, outCfg));
                 refreshWarpUi();
-                warpStatus.setText("ключ готов ✓" + (outErr != null && outErr.contains("встроенный") ? " (встроенный)" : ""));
-                toast("WARP сгенерирован");
+                warpStatus.setText("готово ✓ " + countryFlag(want) + " " + warpCountryName(want)
+                        + (outErr != null && outErr.contains("встроенный") ? " (встроенный)" : ""));
+                toast("WARP: " + warpCountryName(want));
             });
         }, "warp-gen").start();
     }
 
-    private String fetchWarpConfig() throws Exception {
-        HttpURLConnection c = (HttpURLConnection) new URL(WARP_API).openConnection();
+    /** Помечаем конфиг страной и случайным хвостом, чтобы записи не схлопывались. */
+    private static String stampWarpCountry(String cfg, String code) {
+        return "# WARP " + code + " " + Long.toHexString(System.nanoTime()) + "\n" + cfg;
+    }
+
+    private String fetchWarpConfig(String country) throws Exception {
+        String url = WARP_API + (country == null || country.isEmpty() ? "" : "?country=" + country);
+        HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
         c.setConnectTimeout(15000);
         c.setReadTimeout(20000);
         c.setRequestMethod("GET");
@@ -948,6 +1054,7 @@ public class MainActivity extends Activity {
         i.putExtra(EngineVpnService.EXTRA_SELECTION, pendingSelection);
         startFg(i);
         connecting = true;
+        warpMode = false;
         resetStats();
         lastDetail = "";
         lastNode = "";
@@ -955,6 +1062,7 @@ public class MainActivity extends Activity {
     }
 
     private void connectWarp(String raw) {
+        warpMode = true;
         boolean running = WarpTunnelService.isRunning() || EngineVpnService.isRunning();
         if (running) {
             stopAll();
@@ -976,6 +1084,7 @@ public class MainActivity extends Activity {
         i.putExtra(WarpTunnelService.EXTRA_RAW, pendingRaw);
         startFg(i);
         connecting = true;
+        warpMode = true;
         resetStats();
         lastDetail = "";
         lastNode = "";
@@ -1051,6 +1160,7 @@ public class MainActivity extends Activity {
         WarpTunnelService.markStopped();
         EngineVpnService.markStopped();
         connecting = false;
+        warpMode = false;
         lastDetail = "";
         lastNode = "";
         resetStats();
@@ -1106,7 +1216,11 @@ public class MainActivity extends Activity {
             trafficStatsText.setText("—");
             exitNodePing.setText("—");
         }
-        nodeText.setText(lastNode.isEmpty() ? selectionTitle() : "сервер: " + lastNode);
+        if (WarpTunnelService.isRunning() || (busy && warpMode)) {
+            nodeText.setText("WARP");
+        } else {
+            nodeText.setText(lastNode.isEmpty() ? selectionTitle() : "сервер: " + lastNode);
+        }
         if (orbitRing != null) orbitRing.setActive(on || busy);
         if (neonEdge != null) neonEdge.setActive(on || busy);
         setAmbient(on || busy);

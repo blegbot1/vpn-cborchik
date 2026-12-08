@@ -29,6 +29,19 @@
         android:textColor="#ff6a7278"
         android:textSize="10sp" />
 
+    <HorizontalScrollView
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="10dp"
+        android:scrollbars="none">
+
+        <LinearLayout
+            android:id="@+id/warp_country_row"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:orientation="horizontal" />
+    </HorizontalScrollView>
+
     <Button
         android:id="@+id/btn_gen_warp"
         android:layout_width="match_parent"

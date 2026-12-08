@@ -44,7 +44,7 @@
                     android:layout_height="wrap_content"
                     android:fontFamily="monospace"
                     android:letterSpacing="0.16"
-                    android:text="КИБЕРПОРТАЛ // LITE"
+                    android:text="SECURE LINK // ONLINE"
                     android:textColor="#ff6a7278"
                     android:textSize="10sp" />
 
@@ -55,7 +55,7 @@
                     android:fontFamily="monospace"
                     android:maxLines="1"
                     android:singleLine="true"
-                    android:text="КИБЕРПОРТАЛ"
+                    android:text="vpn-cborchik"
                     android:textColor="#ff8aa0b0"
                     android:textSize="18sp"
                     android:textStyle="bold" />

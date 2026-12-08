@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">КИБЕРПОРТАЛ LITE</string>
+    <string name="app_name">vpn-cborchik</string>
     <string name="nav_vpn">ВПН</string>
     <string name="nav_servers">СЕРВЕРЫ</string>
     <string name="nav_warp">WARP</string>

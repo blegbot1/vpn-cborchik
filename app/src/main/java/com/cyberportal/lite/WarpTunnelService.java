@@ -125,7 +125,7 @@ public class WarpTunnelService extends VpnService {
                 broadcast("статус: подключение (порт " + port + ")...");
 
                 Builder b = new Builder();
-                b.setSession("КИБЕРПОРТАЛ LITE");
+                b.setSession("vpn-cborchik");
                 b.setMtu(cfg.mtu);
                 b.setBlocking(true);
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -321,8 +321,7 @@ public class WarpTunnelService extends VpnService {
                 }
 
                 if (tick % 2 == 0) {
-                    updateNotification(Stats.line(rxSpeed, txSpeed, lastPing)
-                            + "\n" + Stats.total(u.rx, u.tx));
+                    updateNotification(Stats.line(rxSpeed, txSpeed, lastPing));
                 }
                 broadcastStats(rxSpeed, txSpeed, lastPing, u.rx, u.tx);
 
@@ -467,16 +466,14 @@ public class WarpTunnelService extends VpnService {
             line1 = text.substring(0, nl);
             line2 = text.substring(nl + 1);
         }
-        b.setContentTitle("КИБЕРПОРТАЛ LITE")
-                .setContentText(line1)
+        // одна строка без BigTextStyle: раньше текст дублировался в развёрнутом виде
+        b.setContentTitle("vpn-cborchik · WARP")
+                .setContentText(line2 == null ? line1 : line1 + "   " + line2)
                 .setSmallIcon(R.drawable.ic_stat)
                 .setContentIntent(pi)
                 .setOngoing(true)
-                .setOnlyAlertOnce(true);
-        if (line2 != null) {
-            b.setSubText(line2)
-                    .setStyle(new Notification.BigTextStyle().bigText(line1 + " · " + line2));
-        }
+                .setOnlyAlertOnce(true)
+                .setShowWhen(false);
         return b.build();
     }
 }
