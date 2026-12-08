@@ -57,6 +57,7 @@ public class ModMatrixBg extends View implements Runnable {
     private float[] speed;
     private float[] y;
     private boolean ready;
+    private boolean built;
 
     // ---- комета
     private float shootX, shootY, shootVX, shootVY, shootLife;
@@ -120,6 +121,7 @@ public class ModMatrixBg extends View implements Runnable {
                 new float[]{0f, 0.45f, 1f}, Shader.TileMode.CLAMP));
 
         ready = true;
+        built = true;
         lastTs = SystemClock.uptimeMillis();
     }
 
@@ -430,6 +432,10 @@ public class ModMatrixBg extends View implements Runnable {
     @Override
     protected void onAttachedToWindow() {
         super.onAttachedToWindow();
+        if (built && bgBmp == null && getWidth() > 0 && getHeight() > 0) {
+            buildStatics(getWidth(), getHeight());
+            buildStars(getWidth(), getHeight());
+        }
         lastTs = SystemClock.uptimeMillis();
         startTs = lastTs;
         removeCallbacks(this);
