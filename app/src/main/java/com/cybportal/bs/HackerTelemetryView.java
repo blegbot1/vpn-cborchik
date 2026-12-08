@@ -221,9 +221,21 @@ public class HackerTelemetryView extends View implements Runnable {
 
     @Override
     public void run() {
-        if (getWindowToken() == null || getVisibility() != View.VISIBLE) return;
+        if (!isShown() || getWindowVisibility() != View.VISIBLE) return;
         invalidate();
         postOnAnimation(this);
+    }
+
+    @Override
+    protected void onWindowVisibilityChanged(int visibility) {
+        super.onWindowVisibilityChanged(visibility);
+        if (visibility == View.VISIBLE) {
+            startTs = SystemClock.uptimeMillis();
+            removeCallbacks(this);
+            postOnAnimation(this);
+        } else {
+            removeCallbacks(this);
+        }
     }
 
     @Override

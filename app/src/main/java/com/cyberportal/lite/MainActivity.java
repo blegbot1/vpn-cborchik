@@ -376,7 +376,13 @@ public class MainActivity extends Activity {
         }
 
         handleIntent(getIntent());
-        playBootAnimation();
+        // заставка — только на холодном старте; при пересоздании активити сразу прячем
+        if (savedInstanceState == null) {
+            playBootAnimation();
+        } else {
+            View boot = findViewById(R.id.boot_overlay);
+            if (boot != null) boot.setVisibility(View.GONE);
+        }
     }
 
     /** Заставка запуска: чёрный оверлей плавно гаснет, интерфейс остаётся под ним. */

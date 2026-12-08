@@ -3,6 +3,7 @@ package com.cybportal.bs;
 import android.content.Context;
 import android.graphics.Canvas;
 import android.graphics.LinearGradient;
+import android.graphics.Matrix;
 import android.graphics.Paint;
 import android.graphics.Path;
 import android.graphics.Shader;
@@ -38,6 +39,8 @@ public class TrafficGraphView extends View implements Runnable {
     private float density;
     private Shader rxFillShader;
     private Shader txFillShader;
+    private Shader scanShader;
+    private final Matrix scanMatrix = new Matrix();
 
     public TrafficGraphView(Context context) {
         super(context);
@@ -83,6 +86,10 @@ public class TrafficGraphView extends View implements Runnable {
                 new int[]{0x664BFFD8, 0x084BFFD8}, null, Shader.TileMode.CLAMP);
         txFillShader = new LinearGradient(0, pad, 0, base,
                 new int[]{0x558A7BFF, 0x088A7BFF}, null, Shader.TileMode.CLAMP);
+        // сканер: один шейдер, двигаем матрицей, а не создаём каждый кадр
+        scanShader = new LinearGradient(-10f * density, 0, 10f * density, 0,
+                new int[]{0x000BFFD8, 0x224BFFD8, 0x000BFFD8},
+                new float[]{0f, 0.5f, 1f}, Shader.TileMode.CLAMP);
     }
 
     public void push(long rxBps, long txBps) {
@@ -136,11 +143,13 @@ public class TrafficGraphView extends View implements Runnable {
 
         // бегущий сканер
         float sx = pad + ((t * 0.16f) % 1f) * plotW;
-        scan.setShader(new LinearGradient(sx - 10f * density, 0, sx + 10f * density, 0,
-                new int[]{0x000BFFD8, 0x224BFFD8, 0x000BFFD8},
-                new float[]{0f, 0.5f, 1f}, Shader.TileMode.CLAMP));
-        canvas.drawRect(sx - 10f * density, pad, sx + 10f * density, h - pad, scan);
-        scan.setShader(null);
+        if (scanShader != null) {
+            scanMatrix.setTranslate(sx, 0f);
+            scanShader.setLocalMatrix(scanMatrix);
+            scan.setShader(scanShader);
+            canvas.drawRect(sx - 10f * density, pad, sx + 10f * density, h - pad, scan);
+            scan.setShader(null);
+        }
 
         // подписи
         text.setColor(0xCC4BFFD8);
@@ -205,9 +214,21 @@ public class TrafficGraphView extends View implements Runnable {
 
     @Override
     public void run() {
-        if (getWindowToken() == null || getVisibility() != View.VISIBLE) return;
+        if (!isShown() || getWindowVisibility() != View.VISIBLE) return;
         invalidate();
         postOnAnimation(this);
+    }
+
+    @Override
+    protected void onWindowVisibilityChanged(int visibility) {
+        super.onWindowVisibilityChanged(visibility);
+        if (visibility == View.VISIBLE) {
+            startTs = SystemClock.uptimeMillis();
+            removeCallbacks(this);
+            postOnAnimation(this);
+        } else {
+            removeCallbacks(this);
+        }
     }
 
     @Override

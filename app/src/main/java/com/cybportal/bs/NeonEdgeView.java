@@ -5,6 +5,7 @@ import android.graphics.Canvas;
 import android.graphics.Matrix;
 import android.graphics.Paint;
 import android.graphics.RectF;
+import android.graphics.Shader;
 import android.graphics.SweepGradient;
 import android.os.SystemClock;
 import android.util.AttributeSet;
@@ -24,6 +25,7 @@ public class NeonEdgeView extends View implements Runnable {
     private boolean active;
     private long startTs;
     private float density;
+    private Shader sweepShader;
 
     public NeonEdgeView(Context context) {
         super(context);
@@ -73,6 +75,17 @@ public class NeonEdgeView extends View implements Runnable {
     }
 
     @Override
+    protected void onSizeChanged(int w, int h, int oldw, int oldh) {
+        super.onSizeChanged(w, h, oldw, oldh);
+        if (w <= 0 || h <= 0) return;
+        // шейдер строим один раз на размер, дальше только крутим матрицей —
+        // иначе SweepGradient создаётся каждый кадр и мусорит в GC
+        sweepShader = new SweepGradient(w / 2f, h / 2f,
+                new int[]{0x004BFFD8, 0xCC4BFFD8, 0x008A7BFF, 0xCC8A7BFF, 0x004BFFD8},
+                new float[]{0f, 0.18f, 0.42f, 0.68f, 1f});
+    }
+
+    @Override
     protected void onDraw(Canvas canvas) {
         super.onDraw(canvas);
         if (!active) return;
@@ -87,18 +100,16 @@ public class NeonEdgeView extends View implements Runnable {
 
         float cx = w / 2f;
         float cy = h / 2f;
-        SweepGradient shader = new SweepGradient(cx, cy,
-                new int[]{0x004BFFD8, 0xCC4BFFD8, 0x008A7BFF, 0xCC8A7BFF, 0x004BFFD8},
-                new float[]{0f, 0.18f, 0.42f, 0.68f, 1f});
+        if (sweepShader == null) return;
         matrix.reset();
         matrix.postRotate(t * 55f, cx, cy);
-        shader.setLocalMatrix(matrix);
+        sweepShader.setLocalMatrix(matrix);
 
-        glow.setShader(shader);
+        glow.setShader(sweepShader);
         glow.setAlpha(70);
         canvas.drawRoundRect(rect, corner, corner, glow);
 
-        paint.setShader(shader);
+        paint.setShader(sweepShader);
         canvas.drawRoundRect(rect, corner, corner, paint);
 
         paint.setShader(null);

@@ -5,6 +5,7 @@ import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.LinearGradient;
+import android.graphics.Matrix;
 import android.graphics.Paint;
 import android.graphics.RadialGradient;
 import android.graphics.Shader;
@@ -41,7 +42,8 @@ public class ModMatrixBg extends View implements Runnable {
     private Bitmap nebulaBmp;
 
     // ---- звёзды
-    private int[] starX, starY, starR;
+    private int[] starX, starR;
+    private float[] starY;
     private float[] starPh, starSpd;
     private int[] starTint;
     private int starCount;
@@ -63,6 +65,9 @@ public class ModMatrixBg extends View implements Runnable {
     private float shootX, shootY, shootVX, shootVY, shootLife;
     private Shader shootShader;
     private long nextShootAt;
+
+    private Shader scanShader;
+    private final Matrix scanMatrix = new Matrix();
 
     private long startTs;
     private long lastTs;
@@ -120,6 +125,10 @@ public class ModMatrixBg extends View implements Runnable {
                 new int[]{0x6639FFC0, 0x2239FFC0, 0x0039FFC0},
                 new float[]{0f, 0.45f, 1f}, Shader.TileMode.CLAMP));
 
+        scanShader = new LinearGradient(0f, -26f, 0f, 26f,
+                new int[]{0x0000FFC8, 0x1E4BFFD8, 0x0000FFC8},
+                new float[]{0f, 0.5f, 1f}, Shader.TileMode.CLAMP);
+
         ready = true;
         built = true;
         lastTs = SystemClock.uptimeMillis();
@@ -132,6 +141,10 @@ public class ModMatrixBg extends View implements Runnable {
     // ------------------------------------------------------------------ статика
 
     private void buildStatics(int w, int h) {
+        // старые битмапы (например, после ресайза окна) надо освободить,
+        // иначе createBitmap копит нативную память до GC
+        if (bgBmp != null && !bgBmp.isRecycled()) bgBmp.recycle();
+        if (nebulaBmp != null && !nebulaBmp.isRecycled()) nebulaBmp.recycle();
         bgBmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
         Canvas c = new Canvas(bgBmp);
 
@@ -246,14 +259,14 @@ public class ModMatrixBg extends View implements Runnable {
     private void buildStars(int w, int h) {
         starCount = 150;
         starX = new int[starCount];
-        starY = new int[starCount];
+        starY = new float[starCount];
         starR = new int[starCount];
         starPh = new float[starCount];
         starSpd = new float[starCount];
         starTint = new int[starCount];
         for (int i = 0; i < starCount; i++) {
             starX[i] = (int) (rnd.nextFloat() * w);
-            starY[i] = (int) (rnd.nextFloat() * h);
+            starY[i] = rnd.nextFloat() * h;
             starR[i] = rnd.nextInt(10) < 3 ? 2 : 1;
             starPh[i] = rnd.nextFloat() * 6.2832f;
             starSpd[i] = 0.4f + rnd.nextFloat() * 1.6f;
@@ -286,9 +299,21 @@ public class ModMatrixBg extends View implements Runnable {
 
     @Override
     public void run() {
-        if (getWindowToken() == null || getVisibility() != View.VISIBLE) return;
+        if (!isShown() || getWindowVisibility() != View.VISIBLE) return;
         invalidate();
         postOnAnimation(this);
+    }
+
+    @Override
+    protected void onWindowVisibilityChanged(int visibility) {
+        super.onWindowVisibilityChanged(visibility);
+        if (visibility == View.VISIBLE) {
+            lastTs = SystemClock.uptimeMillis();
+            removeCallbacks(this);
+            postOnAnimation(this);
+        } else {
+            removeCallbacks(this);
+        }
     }
 
     @Override
@@ -314,16 +339,17 @@ public class ModMatrixBg extends View implements Runnable {
             bmpPaint.setAlpha(255);
         }
 
-        drawStars(canvas, w, h, t);
+        drawStars(canvas, w, h, t, dt);
         drawShootingStar(canvas, w, h, now, dt, t);
         drawMatrix(canvas, h, dt, t);
         drawScanLine(canvas, w, h, t);
     }
 
-    private void drawStars(Canvas canvas, int w, int h, float t) {
+    private void drawStars(Canvas canvas, int w, int h, float t, float dt) {
         for (int i = 0; i < starCount; i++) {
-            starY[i] = (int) (starY[i] - dtDrift(i) * 0.06f);
-            if (starY[i] < -4) starY[i] = h + 4;
+            // пиксели в секунду, а не в кадр: на 120 Гц звёзды не летят вдвое быстрее
+            starY[i] -= dtDrift(i) * 3.6f * dt * 0.001f;
+            if (starY[i] < -4f) starY[i] = h + 4f;
             float tw = 0.45f + 0.55f * (0.5f + 0.5f * (float) Math.sin(t * starSpd[i] + starPh[i]));
             int a = (int) (255 * tw);
             starPaint.setColor(starTint[i]);
@@ -345,10 +371,6 @@ public class ModMatrixBg extends View implements Runnable {
             shootVY = 0.32f + rnd.nextFloat() * 0.2f;
             shootLife = 1f;
             nextShootAt = now + 3200 + rnd.nextInt(5200);
-            float tail = w * 0.3f;
-            shootShader = new LinearGradient(shootX, shootY,
-                    shootX - shootVX * tail, shootY - shootVY * tail,
-                    0x00E8FFF8, 0xFFB8FFF0, Shader.TileMode.CLAMP);
         }
         if (shootLife <= 0f) return;
 
@@ -363,7 +385,12 @@ public class ModMatrixBg extends View implements Runnable {
             return;
         }
 
+        // градиент хвоста строим от текущей головы, иначе шейдер остаётся
+        // прибитым к точке спавна и комета летит с «отклеившимся» хвостом
         float tail = w * 0.28f * shootLife;
+        shootShader = new LinearGradient(shootX, shootY,
+                shootX - shootVX * tail, shootY - shootVY * tail,
+                0x00E8FFF8, 0xFFB8FFF0, Shader.TileMode.CLAMP);
         shootPaint.setShader(shootShader);
         shootPaint.setStrokeWidth(2.2f);
         shootPaint.setStrokeCap(Paint.Cap.ROUND);
@@ -444,11 +471,13 @@ public class ModMatrixBg extends View implements Runnable {
         float period = 11f;
         float p = (t % period) / period;
         float yy = p * (h + 120f) - 60f;
-        scanPaint.setShader(new LinearGradient(0, yy - 26f, 0, yy + 26f,
-                new int[]{0x0000FFC8, 0x1E4BFFD8, 0x0000FFC8},
-                new float[]{0f, 0.5f, 1f}, Shader.TileMode.CLAMP));
-        canvas.drawRect(0, yy - 26f, w, yy + 26f, scanPaint);
-        scanPaint.setShader(null);
+        if (scanShader != null) {
+            scanMatrix.setTranslate(0f, yy);
+            scanShader.setLocalMatrix(scanMatrix);
+            scanPaint.setShader(scanShader);
+            canvas.drawRect(0, yy - 26f, w, yy + 26f, scanPaint);
+            scanPaint.setShader(null);
+        }
     }
 
     @Override

@@ -23,6 +23,8 @@ public class OrbitRingView extends View implements Runnable {
     private final RectF oval = new RectF();
 
     private android.graphics.Shader glowShader;
+    private android.graphics.Shader outerSweep;
+    private android.graphics.Shader innerSweep;
 
     private boolean active;
     private long startTs;
@@ -82,6 +84,13 @@ public class OrbitRingView extends View implements Runnable {
         glowShader = new android.graphics.RadialGradient(cx, cy, r,
                 new int[]{0x5539FFC0, 0x2239FFC0, 0x0039FFC0},
                 new float[]{0f, 0.55f, 1f}, android.graphics.Shader.TileMode.CLAMP);
+        // кольцевые градиенты кэшируем на размер: раньше создавались каждый кадр
+        outerSweep = new SweepGradient(cx, cy,
+                new int[]{0x004BFFD8, 0xCC4BFFD8, 0x004BFFD8, 0x0016FFB4},
+                new float[]{0f, 0.28f, 0.55f, 1f});
+        innerSweep = new SweepGradient(cx, cy,
+                new int[]{0x008A7BFF, 0xAA8A7BFF, 0x00B24BFF, 0x008A7BFF},
+                new float[]{0f, 0.2f, 0.6f, 1f});
     }
 
     @Override
@@ -112,9 +121,7 @@ public class OrbitRingView extends View implements Runnable {
         float r1 = Math.min(w, h) * 0.48f;
         oval.set(cx - r1, cy - r1, cx + r1, cy + r1);
         arcPaint.setStrokeWidth(Math.max(2f, w * 0.016f));
-        arcPaint.setShader(new SweepGradient(cx, cy,
-                new int[]{0x004BFFD8, 0xCC4BFFD8, 0x004BFFD8, 0x0016FFB4},
-                new float[]{0f, 0.28f, 0.55f, 1f}));
+        arcPaint.setShader(outerSweep);
         canvas.save();
         canvas.rotate(t * 62f, cx, cy);
         arcPaint.setAlpha((int) (210 * breathe));
@@ -126,9 +133,7 @@ public class OrbitRingView extends View implements Runnable {
         float r2 = Math.min(w, h) * 0.40f;
         oval.set(cx - r2, cy - r2, cx + r2, cy + r2);
         arcPaint.setStrokeWidth(Math.max(1.4f, w * 0.009f));
-        arcPaint.setShader(new SweepGradient(cx, cy,
-                new int[]{0x008A7BFF, 0xAA8A7BFF, 0x00B24BFF, 0x008A7BFF},
-                new float[]{0f, 0.2f, 0.6f, 1f}));
+        arcPaint.setShader(innerSweep);
         canvas.save();
         canvas.rotate(-t * 41f, cx, cy);
         arcPaint.setAlpha((int) (170 * (1.1f - breathe)));

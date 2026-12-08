@@ -26,6 +26,8 @@ public class BootOverlayView extends View implements Runnable {
 
     private long startTs;
     private float density;
+    private android.graphics.Shader glowShader;
+    private android.graphics.Shader barShader;
 
     public BootOverlayView(Context context) {
         super(context);
@@ -55,6 +57,25 @@ public class BootOverlayView extends View implements Runnable {
     }
 
     @Override
+    protected void onSizeChanged(int w, int h, int oldw, int oldh) {
+        super.onSizeChanged(w, h, oldw, oldh);
+        if (w <= 0 || h <= 0) return;
+        float cx = w * 0.5f;
+        float cy = h * 0.42f;
+        float min = Math.min(w, h);
+        float core = clamp(min * 0.055f, 20f * density, 40f * density);
+        // кэш шейдеров на размер: заставка живёт ~2 с и не должна
+        // аллоцировать градиенты каждый кадр
+        glowShader = new RadialGradient(cx, cy, core * 5.0f,
+                new int[]{0x774BFFD8, 0x224BFFD8, 0x004BFFD8},
+                new float[]{0f, 0.4f, 1f}, Shader.TileMode.CLAMP);
+        float barW = Math.min(w * 0.5f, 280f * density);
+        float barX = cx - barW * 0.5f;
+        barShader = new LinearGradient(barX, 0, barX + barW, 0,
+                new int[]{0xFF4BFFD8, 0xFF8A7BFF}, null, Shader.TileMode.CLAMP);
+    }
+
+    @Override
     protected void onDraw(Canvas canvas) {
         int w = getWidth();
         int h = getHeight();
@@ -73,11 +94,11 @@ public class BootOverlayView extends View implements Runnable {
         float core = clamp(min * 0.055f, 20f * density, 40f * density);
 
         // мягкое свечение ядра
-        glow.setShader(new RadialGradient(cx, cy, core * 5.0f,
-                new int[]{0x774BFFD8, 0x224BFFD8, 0x004BFFD8},
-                new float[]{0f, 0.4f, 1f}, Shader.TileMode.CLAMP));
-        canvas.drawCircle(cx, cy, core * 5.0f, glow);
-        glow.setShader(null);
+        if (glowShader != null) {
+            glow.setShader(glowShader);
+            canvas.drawCircle(cx, cy, core * 5.0f, glow);
+            glow.setShader(null);
+        }
 
         // орбиты
         drawOrbit(canvas, cx, cy, core * 2.1f, t * 70f, 120f, 0xCC4BFFD8);
@@ -118,10 +139,11 @@ public class BootOverlayView extends View implements Runnable {
         float barH = 2.5f * density;
         fill.setColor(0x3320A090);
         canvas.drawRoundRect(barX, barY, barX + barW, barY + barH, barH, barH, fill);
-        fill.setShader(new LinearGradient(barX, 0, barX + barW, 0,
-                new int[]{0xFF4BFFD8, 0xFF8A7BFF}, null, Shader.TileMode.CLAMP));
-        canvas.drawRoundRect(barX, barY, barX + barW * progress, barY + barH, barH, barH, fill);
-        fill.setShader(null);
+        if (barShader != null) {
+            fill.setShader(barShader);
+            canvas.drawRoundRect(barX, barY, barX + barW * progress, barY + barH, barH, barH, fill);
+            fill.setShader(null);
+        }
 
         text.setTextSize(9f * density);
         text.setLetterSpacing(0.22f);
@@ -145,9 +167,20 @@ public class BootOverlayView extends View implements Runnable {
 
     @Override
     public void run() {
-        if (getWindowToken() == null || getVisibility() != View.VISIBLE) return;
+        if (!isShown() || getWindowVisibility() != View.VISIBLE) return;
         invalidate();
         postOnAnimation(this);
+    }
+
+    @Override
+    protected void onWindowVisibilityChanged(int visibility) {
+        super.onWindowVisibilityChanged(visibility);
+        if (visibility == View.VISIBLE) {
+            removeCallbacks(this);
+            postOnAnimation(this);
+        } else {
+            removeCallbacks(this);
+        }
     }
 
     @Override
