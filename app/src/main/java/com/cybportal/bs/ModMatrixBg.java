@@ -101,8 +101,8 @@ public class ModMatrixBg extends View implements Runnable {
         super.onSizeChanged(w, h, oldw, oldh);
         if (w <= 0 || h <= 0) return;
 
-        buildStatics(w, h);
         buildStars(w, h);
+        buildStatics(w, h);
 
         fontSize = clamp(w / 40f, 13f, 19f);
         glyphPaint.setTextSize(fontSize);
@@ -182,6 +182,28 @@ public class ModMatrixBg extends View implements Runnable {
             int a = 20 + rnd.nextInt(60);
             dim.setColor(Color.argb(a, 190, 220, 235));
             c.drawCircle(x, yy, r, dim);
+        }
+
+        // сеть созвездий: тонкие линии между близкими звёздами
+        if (starX != null && starCount > 1) {
+            Paint link = new Paint(Paint.ANTI_ALIAS_FLAG);
+            link.setStrokeWidth(0.7f);
+            float maxD = Math.min(w, h) * 0.17f;
+            float maxD2 = maxD * maxD;
+            for (int i = 0; i < starCount; i++) {
+                if (starY[i] > h * 0.78f) continue;
+                for (int j = i + 1; j < starCount; j++) {
+                    if (starY[j] > h * 0.78f) continue;
+                    float dx = starX[i] - starX[j];
+                    float dy = starY[i] - starY[j];
+                    float d2 = dx * dx + dy * dy;
+                    if (d2 > maxD2) continue;
+                    float near = 1f - (float) Math.sqrt(d2) / maxD;
+                    int a = (int) (8 + 26 * near);
+                    link.setColor(Color.argb(a, 90, 220, 205));
+                    c.drawLine(starX[i], starY[i], starX[j], starY[j], link);
+                }
+            }
         }
 
         // виньетка
@@ -433,8 +455,8 @@ public class ModMatrixBg extends View implements Runnable {
     protected void onAttachedToWindow() {
         super.onAttachedToWindow();
         if (built && bgBmp == null && getWidth() > 0 && getHeight() > 0) {
-            buildStatics(getWidth(), getHeight());
             buildStars(getWidth(), getHeight());
+            buildStatics(getWidth(), getHeight());
         }
         lastTs = SystemClock.uptimeMillis();
         startTs = lastTs;

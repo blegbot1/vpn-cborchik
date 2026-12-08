@@ -19,7 +19,10 @@ public class OrbitRingView extends View implements Runnable {
 
     private final Paint arcPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint dotPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint glowPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final RectF oval = new RectF();
+
+    private android.graphics.Shader glowShader;
 
     private boolean active;
     private long startTs;
@@ -70,6 +73,18 @@ public class OrbitRingView extends View implements Runnable {
     }
 
     @Override
+    protected void onSizeChanged(int w, int h, int oldw, int oldh) {
+        super.onSizeChanged(w, h, oldw, oldh);
+        if (w <= 0 || h <= 0) return;
+        float cx = w / 2f;
+        float cy = h / 2f;
+        float r = Math.min(w, h) * 0.52f;
+        glowShader = new android.graphics.RadialGradient(cx, cy, r,
+                new int[]{0x5539FFC0, 0x2239FFC0, 0x0039FFC0},
+                new float[]{0f, 0.55f, 1f}, android.graphics.Shader.TileMode.CLAMP);
+    }
+
+    @Override
     protected void onDraw(Canvas canvas) {
         super.onDraw(canvas);
         if (!active) return;
@@ -82,6 +97,16 @@ public class OrbitRingView extends View implements Runnable {
         float cx = w / 2f;
         float cy = h / 2f;
         float breathe = 0.62f + 0.38f * (0.5f + 0.5f * (float) Math.sin(t * 2.3f));
+
+        // мягкое неоновое свечение под кнопкой
+        if (glowShader != null) {
+            float gr = Math.min(w, h) * 0.52f;
+            glowPaint.setShader(glowShader);
+            glowPaint.setAlpha((int) (58 * breathe));
+            canvas.drawCircle(cx, cy, gr, glowPaint);
+            glowPaint.setShader(null);
+            glowPaint.setAlpha(255);
+        }
 
         // внешняя дуга: бирюза, по часовой
         float r1 = Math.min(w, h) * 0.48f;
