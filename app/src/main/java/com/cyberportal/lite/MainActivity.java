@@ -19,6 +19,7 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.text.TextUtils;
 import android.view.Gravity;
 import android.view.View;
@@ -63,6 +64,8 @@ public class MainActivity extends Activity {
     public static final String EXTRA_PING = "ping";
     public static final String EXTRA_RX_TOTAL = "rx_total";
     public static final String EXTRA_TX_TOTAL = "tx_total";
+    public static final String EXTRA_HS = "hs";
+    public static final String EXTRA_PEER = "peer";
 
     private static final String PREFS = "cyberportal_lite";
     private static final String WARP_API = "http://201.58.186.122:3100/api/warp";
@@ -163,7 +166,31 @@ public class MainActivity extends Activity {
     private long statRxTotal = -1;
     private long statTxTotal = -1;
 
+    /* телеметрия сессии */
+    private TextView sessionState;
+    private TextView sessionUptime;
+    private TextView sessionChannel;
+    private TextView sessionAvg;
+    private TextView sessionRxTotal;
+    private TextView sessionTxTotal;
+    private TextView sessionPeak;
+    private TextView sessionPeer;
+    private long sessionStartMs = 0;
+    private long peakRx = 0;
+    private long peakTx = 0;
+    private long lastHandshake = -1;
+    private String lastPeer = "";
+
     private final Handler ui = new Handler(Looper.getMainLooper());
+
+    /** Раз в секунду обновляет «часы» сессии и среднюю скорость. */
+    private final Runnable sessionTicker = new Runnable() {
+        @Override
+        public void run() {
+            updateSession();
+            ui.postDelayed(this, 1000L);
+        }
+    };
 
     private final BroadcastReceiver receiver = new BroadcastReceiver() {
         @Override
@@ -175,6 +202,11 @@ public class MainActivity extends Activity {
                 statPing = intent.getLongExtra(EXTRA_PING, -1);
                 statRxTotal = intent.getLongExtra(EXTRA_RX_TOTAL, -1);
                 statTxTotal = intent.getLongExtra(EXTRA_TX_TOTAL, -1);
+                if (statRx > peakRx) peakRx = statRx;
+                if (statTx > peakTx) peakTx = statTx;
+                lastHandshake = intent.getLongExtra(EXTRA_HS, lastHandshake);
+                String peer = intent.getStringExtra(EXTRA_PEER);
+                if (peer != null && !peer.isEmpty()) lastPeer = peer;
                 if (trafficGraph != null) trafficGraph.push(statRx, statTx);
                 refreshStatus();
                 return;
@@ -183,6 +215,11 @@ public class MainActivity extends Activity {
             if (msg == null) return;
             lastDetail = msg;
             if (msg.startsWith("сервер:")) lastNode = msg.substring("сервер:".length()).trim();
+            int pi = msg.indexOf("порт ");
+            if (pi >= 0 && msg.contains("подключено")) {
+                String tail = msg.substring(pi + 5).replaceAll("[^0-9].*$", "").trim();
+                if (!tail.isEmpty()) lastPeer = "127.0.0.1:" + tail;
+            }
             if (msg.contains("подключено") || msg.contains("отключено") || msg.startsWith("ошибка")) {
                 connecting = false;
             }
@@ -230,6 +267,15 @@ public class MainActivity extends Activity {
         neonEdge = findViewById(R.id.neon_edge);
         trafficGraph = findViewById(R.id.traffic_graph);
         brandTitle = findViewById(R.id.brand_title);
+
+        sessionState = findViewById(R.id.session_state);
+        sessionUptime = findViewById(R.id.session_uptime);
+        sessionChannel = findViewById(R.id.session_channel);
+        sessionAvg = findViewById(R.id.session_avg);
+        sessionRxTotal = findViewById(R.id.session_rx_total);
+        sessionTxTotal = findViewById(R.id.session_tx_total);
+        sessionPeak = findViewById(R.id.session_peak);
+        sessionPeer = findViewById(R.id.session_peer);
 
         modeAutomatic = findViewById(R.id.mode_automatic);
         modePerformance = findViewById(R.id.mode_performance);
@@ -317,6 +363,7 @@ public class MainActivity extends Activity {
         refreshStatus();
         refreshWarpUi();
         selfTest();
+        ui.postDelayed(sessionTicker, 1000L);
 
         IntentFilter filter = new IntentFilter(ACTION_STATE);
         filter.addAction(ACTION_STATS);
@@ -1178,7 +1225,66 @@ public class MainActivity extends Activity {
         statPing = -1;
         statRxTotal = -1;
         statTxTotal = -1;
+        sessionStartMs = 0;
+        peakRx = 0;
+        peakTx = 0;
+        lastHandshake = -1;
+        lastPeer = "";
         if (trafficGraph != null) trafficGraph.clear();
+    }
+
+    /** Живая сводка сессии: время, канал, средняя/пиковая скорость, объёмы. */
+    private void updateSession() {
+        if (sessionUptime == null) return;
+        boolean on = WarpTunnelService.isRunning() || EngineVpnService.isRunning();
+        boolean busy = connecting && !on;
+
+        if (!on && !busy) {
+            sessionState.setText("OFFLINE");
+            sessionState.setTextColor(0xFF6A7278);
+            sessionUptime.setText("—");
+            sessionChannel.setText("—");
+            sessionAvg.setText("—");
+            sessionRxTotal.setText(Stats.size(statRxTotal));
+            sessionTxTotal.setText(Stats.size(statTxTotal));
+            sessionPeak.setText("—");
+            sessionPeer.setText("—");
+            return;
+        }
+
+        long sec = sessionStartMs > 0
+                ? Math.max(0L, (SystemClock.elapsedRealtime() - sessionStartMs) / 1000L) : 0L;
+        sessionState.setText(busy ? "LINK…" : "ONLINE");
+        sessionState.setTextColor(busy ? 0xFFF3C969 : 0xFF4BFFD8);
+        sessionUptime.setText(duration(sec));
+        sessionChannel.setText(WarpTunnelService.isRunning() || warpMode ? "WARP / WG" : "BS-ENGINE");
+        sessionRxTotal.setText(Stats.size(statRxTotal));
+        sessionTxTotal.setText(Stats.size(statTxTotal));
+        if (sec >= 2 && statRxTotal >= 0 && statTxTotal >= 0) {
+            sessionAvg.setText("↓ " + Stats.rate(statRxTotal / sec)
+                    + "  ↑ " + Stats.rate(statTxTotal / sec));
+        } else {
+            sessionAvg.setText("—");
+        }
+        sessionPeak.setText("↓ " + Stats.rate(peakRx) + "  ↑ " + Stats.rate(peakTx));
+        sessionPeer.setText(peerLine());
+    }
+
+    private String peerLine() {
+        if (lastPeer.isEmpty()) return "—";
+        if (lastHandshake > 0) {
+            long age = System.currentTimeMillis() / 1000L - lastHandshake;
+            if (age >= 0) return lastPeer + " · hs " + age + "с";
+        }
+        return lastPeer;
+    }
+
+    private static String duration(long sec) {
+        long h = sec / 3600L;
+        long m = (sec % 3600L) / 60L;
+        long s = sec % 60L;
+        if (h > 0) return String.format(Locale.ROOT, "%d:%02d:%02d", h, m, s);
+        return String.format(Locale.ROOT, "%02d:%02d", m, s);
     }
 
     private void refreshStatus() {
@@ -1226,6 +1332,14 @@ public class MainActivity extends Activity {
         } else {
             nodeText.setText(lastNode.isEmpty() ? selectionTitle() : "сервер: " + lastNode);
         }
+        if (on) {
+            if (sessionStartMs == 0) sessionStartMs = SystemClock.elapsedRealtime();
+        } else if (!busy) {
+            sessionStartMs = 0;
+            peakRx = 0;
+            peakTx = 0;
+        }
+        updateSession();
         if (orbitRing != null) orbitRing.setActive(on || busy);
         if (neonEdge != null) neonEdge.setActive(on || busy);
         setAmbient(on || busy);
@@ -1594,6 +1708,7 @@ public class MainActivity extends Activity {
         if (ringPulse != null) ringPulse.cancel();
         if (statusPulse != null) statusPulse.cancel();
         if (brandGlow != null) brandGlow.cancel();
+        ui.removeCallbacks(sessionTicker);
         super.onDestroy();
     }
 }

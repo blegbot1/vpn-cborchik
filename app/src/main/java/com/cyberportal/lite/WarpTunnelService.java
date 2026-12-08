@@ -323,7 +323,7 @@ public class WarpTunnelService extends VpnService {
                 if (tick % 2 == 0) {
                     updateNotification(Stats.line(rxSpeed, txSpeed, lastPing));
                 }
-                broadcastStats(rxSpeed, txSpeed, lastPing, u.rx, u.tx);
+                broadcastStats(rxSpeed, txSpeed, lastPing, u.rx, u.tx, u.handshakeSec, u.endpoint);
 
                 if (tick % 30 == 0) {
                     Log.i(TAG, "uapi: " + (u.rx + "/" + u.tx + " hs=" + u.handshakeSec + " " + u.endpoint));
@@ -334,7 +334,8 @@ public class WarpTunnelService extends VpnService {
         t.start();
     }
 
-    private void broadcastStats(long rx, long tx, long ping, long rxTotal, long txTotal) {
+    private void broadcastStats(long rx, long tx, long ping, long rxTotal, long txTotal,
+                                long hsSec, String endpoint) {
         Intent i = new Intent(MainActivity.ACTION_STATS);
         i.setPackage(getPackageName());
         i.putExtra(MainActivity.EXTRA_RX, rx);
@@ -342,6 +343,10 @@ public class WarpTunnelService extends VpnService {
         i.putExtra(MainActivity.EXTRA_PING, ping);
         i.putExtra(MainActivity.EXTRA_RX_TOTAL, rxTotal);
         i.putExtra(MainActivity.EXTRA_TX_TOTAL, txTotal);
+        i.putExtra(MainActivity.EXTRA_HS, hsSec);
+        if (endpoint != null && !endpoint.isEmpty()) {
+            i.putExtra(MainActivity.EXTRA_PEER, endpoint);
+        }
         sendBroadcast(i);
     }
 
