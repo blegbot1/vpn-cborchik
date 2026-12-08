@@ -45,6 +45,7 @@
                     android:textSize="10sp" />
 
                 <TextView
+                    android:id="@+id/brand_title"
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
                     android:fontFamily="monospace"
@@ -150,6 +151,12 @@
                         android:clickable="true"
                         android:focusable="true"
                         android:focusableInTouchMode="false" />
+
+                    <com.cybportal.bs.OrbitRingView
+                        android:id="@+id/orbit_ring"
+                        android:layout_width="140dp"
+                        android:layout_height="140dp"
+                        android:layout_gravity="center" />
                 </FrameLayout>
             </FrameLayout>
 

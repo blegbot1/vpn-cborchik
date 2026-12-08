@@ -1,6 +1,7 @@
 package com.cyberportal.lite;
 
 import android.Manifest;
+import android.animation.ValueAnimator;
 import android.app.Activity;
 import android.content.BroadcastReceiver;
 import android.content.ClipData;
@@ -22,6 +23,8 @@ import android.text.TextUtils;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.animation.AccelerateDecelerateInterpolator;
+import android.view.animation.OvershootInterpolator;
 import android.widget.ArrayAdapter;
 import android.widget.EditText;
 import android.widget.ImageView;
@@ -29,6 +32,8 @@ import android.widget.LinearLayout;
 import android.widget.ListView;
 import android.widget.TextView;
 import android.widget.Toast;
+
+import com.cybportal.bs.OrbitRingView;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -91,6 +96,14 @@ public class MainActivity extends Activity {
     private ImageView outerCircle;
     private ImageView middleCircle;
     private ImageView powerIcon;
+    private OrbitRingView orbitRing;
+    private TextView brandTitle;
+
+    /* анимации */
+    private ValueAnimator ringPulse;
+    private ValueAnimator statusPulse;
+    private ValueAnimator brandGlow;
+    private boolean ambientRunning;
 
     /* servers screen */
     private LinearLayout modeAutomatic;
@@ -196,6 +209,8 @@ public class MainActivity extends Activity {
         outerCircle = findViewById(R.id.outer_circle_background);
         middleCircle = findViewById(R.id.middle_circle_background);
         powerIcon = findViewById(R.id.power_icon);
+        orbitRing = findViewById(R.id.orbit_ring);
+        brandTitle = findViewById(R.id.brand_title);
 
         modeAutomatic = findViewById(R.id.mode_automatic);
         modePerformance = findViewById(R.id.mode_performance);
@@ -255,7 +270,10 @@ public class MainActivity extends Activity {
         findViewById(R.id.btn_sub).setOnClickListener(v -> subscriptionDialog());
         findViewById(R.id.btn_delete).setOnClickListener(v -> deleteSelected());
 
-        findViewById(R.id.vpn_toggle).setOnClickListener(v -> toggle());
+        findViewById(R.id.vpn_toggle).setOnClickListener(v -> {
+            bouncePower();
+            toggle();
+        });
         findViewById(R.id.action_panel).setOnClickListener(v -> showTab(TAB_SERVERS));
         statusText.setOnClickListener(v -> showTab(TAB_SERVERS));
 
@@ -274,6 +292,8 @@ public class MainActivity extends Activity {
         rebuildWarpList();
         renderSubsCache();
         showTab(TAB_VPN);
+        startAmbientAnimations();
+        startBrandGlow();
         refreshStatus();
         refreshWarpUi();
         selfTest();
@@ -297,8 +317,104 @@ public class MainActivity extends Activity {
             screens[i].setVisibility(i == tab ? View.VISIBLE : View.GONE);
             navItems[i].setBackgroundResource(i == tab ? R.drawable.mode_tile_bg : R.drawable.bottom_nav_item_bg_land);
             tintNav(navItems[i], i == tab);
+            navItems[i].animate().scaleX(i == tab ? 1.04f : 1f).scaleY(i == tab ? 1.04f : 1f)
+                    .setDuration(220).start();
         }
+        View shown = screens[tab];
+        shown.setAlpha(0f);
+        shown.setTranslationY(22f);
+        shown.animate().alpha(1f).translationY(0f).setDuration(260)
+                .setInterpolator(new AccelerateDecelerateInterpolator()).start();
         if (tab == TAB_SERVERS) refreshSelectionUi();
+    }
+
+    /* ---------------- анимации ---------------- */
+
+    private void startAmbientAnimations() {
+        if (ringPulse == null) {
+            ringPulse = ValueAnimator.ofFloat(0f, 1f);
+            ringPulse.setDuration(2100L);
+            ringPulse.setRepeatCount(ValueAnimator.INFINITE);
+            ringPulse.setRepeatMode(ValueAnimator.REVERSE);
+            ringPulse.setInterpolator(new AccelerateDecelerateInterpolator());
+            ringPulse.addUpdateListener(a -> {
+                float f = (float) a.getAnimatedValue();
+                float mid = 1f + 0.055f * f;
+                if (middleCircle != null) {
+                    middleCircle.setScaleX(mid);
+                    middleCircle.setScaleY(mid);
+                }
+                if (outerCircle != null) {
+                    float out = 1f + 0.02f * f;
+                    outerCircle.setScaleX(out);
+                    outerCircle.setScaleY(out);
+                    outerCircle.setAlpha(0.58f + 0.42f * (1f - f));
+                }
+            });
+        }
+        if (statusPulse == null) {
+            statusPulse = ValueAnimator.ofFloat(0f, 1f);
+            statusPulse.setDuration(1150L);
+            statusPulse.setRepeatCount(ValueAnimator.INFINITE);
+            statusPulse.setRepeatMode(ValueAnimator.REVERSE);
+            statusPulse.addUpdateListener(a -> {
+                float f = (float) a.getAnimatedValue();
+                if (statusText != null) statusText.setAlpha(0.6f + 0.4f * (1f - f));
+            });
+        }
+    }
+
+    private void startBrandGlow() {
+        if (brandTitle == null || brandGlow != null) return;
+        brandGlow = ValueAnimator.ofFloat(0f, 1f);
+        brandGlow.setDuration(2600L);
+        brandGlow.setRepeatCount(ValueAnimator.INFINITE);
+        brandGlow.setInterpolator(new AccelerateDecelerateInterpolator());
+        brandGlow.addUpdateListener(a -> {
+            float f = (float) a.getAnimatedValue();
+            float s = 0.5f + 0.5f * (float) Math.sin(f * 6.2832f);
+            int glow = (int) (4f + 9f * s);
+            int alpha = (int) (90 + 120 * s);
+            brandTitle.setShadowLayer(glow, 0f, 0f, Color.argb(alpha, 75, 255, 216));
+            float scale = 1f + 0.014f * s;
+            brandTitle.setScaleX(scale);
+            brandTitle.setScaleY(scale);
+        });
+        brandGlow.start();
+    }
+
+    private void setAmbient(boolean on) {        if (ambientRunning == on) return;
+        ambientRunning = on;
+        if (on) {
+            if (ringPulse != null && !ringPulse.isStarted()) ringPulse.start();
+            if (statusPulse != null && !statusPulse.isStarted()) statusPulse.start();
+        } else {
+            if (ringPulse != null) ringPulse.cancel();
+            if (statusPulse != null) statusPulse.cancel();
+            resetAmbientViews();
+        }
+    }
+
+    private void resetAmbientViews() {
+        if (middleCircle != null) {
+            middleCircle.setScaleX(1f);
+            middleCircle.setScaleY(1f);
+        }
+        if (outerCircle != null) {
+            outerCircle.setScaleX(1f);
+            outerCircle.setScaleY(1f);
+            outerCircle.setAlpha(1f);
+        }
+        if (statusText != null) statusText.setAlpha(1f);
+    }
+
+    private void bouncePower() {
+        View v = findViewById(R.id.vpn_toggle);
+        if (v == null) return;
+        v.animate().scaleX(0.92f).scaleY(0.92f).setDuration(90)
+                .withEndAction(() -> v.animate().scaleX(1f).scaleY(1f)
+                        .setDuration(260).setInterpolator(new OvershootInterpolator(3f)).start())
+                .start();
     }
 
     private void tintNav(LinearLayout item, boolean active) {
@@ -988,6 +1104,8 @@ public class MainActivity extends Activity {
             exitNodePing.setText("—");
         }
         nodeText.setText(lastNode.isEmpty() ? selectionTitle() : "сервер: " + lastNode);
+        if (orbitRing != null) orbitRing.setActive(on || busy);
+        setAmbient(on || busy);
     }
 
     /* ---------------- конфиги / подписка ---------------- */
@@ -1326,11 +1444,32 @@ public class MainActivity extends Activity {
     }
 
     @Override
+    protected void onResume() {
+        super.onResume();
+        if (brandGlow != null && !brandGlow.isStarted()) brandGlow.start();
+        refreshStatus();
+    }
+
+    @Override
+    protected void onPause() {
+        if (ringPulse != null) ringPulse.cancel();
+        if (statusPulse != null) statusPulse.cancel();
+        if (brandGlow != null) brandGlow.cancel();
+        if (orbitRing != null) orbitRing.setActive(false);
+        ambientRunning = false;
+        resetAmbientViews();
+        super.onPause();
+    }
+
+    @Override
     protected void onDestroy() {
         try {
             unregisterReceiver(receiver);
         } catch (Throwable ignored) {
         }
+        if (ringPulse != null) ringPulse.cancel();
+        if (statusPulse != null) statusPulse.cancel();
+        if (brandGlow != null) brandGlow.cancel();
         super.onDestroy();
     }
 }
