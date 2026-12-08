@@ -40,6 +40,8 @@ public class WarpTunnelService extends VpnService {
     private volatile long lastPing = -1;
     /** локальный WARP-релей (подставляет reserved из client_id), если нужен. */
     private volatile WarpRelay relay;
+    /** настоящий endpoint для UI, когда движок смотрит на локальный релей. */
+    private volatile String displayEndpoint = "";
 
     public static boolean isRunning() {
         return running;
@@ -200,6 +202,7 @@ public class WarpTunnelService extends VpnService {
                 if (ok && gen == runGen && !monitorStop) {
                     good = h;
                     relay = r;
+                    displayEndpoint = r != null ? realHost + ":" + port : "";
                     Log.i(TAG, "handshake ok on port " + port);
                     break;
                 }
@@ -219,6 +222,7 @@ public class WarpTunnelService extends VpnService {
                 }
                 WarpRelay rr = relay;
                 relay = null;
+                displayEndpoint = "";
                 if (rr != null) rr.close();
                 return;
             }
@@ -436,10 +440,11 @@ public class WarpTunnelService extends VpnService {
                 if (tick % 2 == 0) {
                     updateNotification(Stats.line(rxSpeed, txSpeed, lastPing));
                 }
-                broadcastStats(rxSpeed, txSpeed, lastPing, u.rx, u.tx, u.handshakeSec, u.endpoint);
+                String shownEndpoint = displayEndpoint.isEmpty() ? u.endpoint : displayEndpoint;
+                broadcastStats(rxSpeed, txSpeed, lastPing, u.rx, u.tx, u.handshakeSec, shownEndpoint);
 
                 if (tick % 30 == 0) {
-                    Log.i(TAG, "uapi: " + (u.rx + "/" + u.tx + " hs=" + u.handshakeSec + " " + u.endpoint));
+                    Log.i(TAG, "uapi: " + (u.rx + "/" + u.tx + " hs=" + u.handshakeSec + " " + shownEndpoint));
                 }
             }
         }, "awg-monitor");
@@ -469,6 +474,7 @@ public class WarpTunnelService extends VpnService {
         running = false;
         WarpRelay r = relay;
         relay = null;
+        displayEndpoint = "";
         if (r != null) r.close();
         int h = handle;
         handle = -1;
