@@ -34,13 +34,13 @@ import java.util.TimeZone;
  */
 public final class WarpRegistrar {
 
-    /** Несколько версий API: старые могут отвечать, пока новая режется. */
-    private static final String[] API_URLS = {
-            "https://api.cloudflareclient.com/v0a5641/reg",
-            "https://api.cloudflareclient.com/v0a2158/reg"
+    /** Пары версия API / CF-Client-Version: старые версии живут дольше новых. */
+    private static final String[][] API_URLS = {
+            {"https://api.cloudflareclient.com/v0a2158/reg", "a-6.11-2223"},
+            {"https://api.cloudflareclient.com/v0a1922/reg", "a-6.3-1922"},
+            {"https://api.cloudflareclient.com/v0a5641/reg", "a-6.38.9-5641"}
     };
-    private static final String UA = "1.1.1.1/6.38.9-5641 (Android 16.0.0)";
-    private static final String CFV = "a-6.38.9-5641";
+    private static final String UA = "okhttp/3.12.1";
 
     /** Публичный ключ WARP-пира Cloudflare. */
     public static final String WARP_PEER_KEY = "bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo=";
@@ -167,16 +167,13 @@ public final class WarpRegistrar {
                 .put("locale", "en_US")
                 .put("model", "PC")
                 .put("tos", nowRfc3339())
-                .put("serial_number", "")
-                .put("os_version", "16.0.0")
-                .put("key_type", "curve25519")
-                .put("tunnel_type", "wireguard");
+                .put("type", "Android");
 
         JSONObject root = null;
         Exception last = null;
-        for (String url : API_URLS) {
+        for (String[] api : API_URLS) {
             try {
-                root = new JSONObject(post(url, body.toString()));
+                root = new JSONObject(post(api[0], api[1], body.toString()));
                 if (root.optBoolean("success", false)) break;
                 last = new IllegalStateException("cloudflare: " + root.optJSONArray("errors"));
                 root = null;
@@ -376,7 +373,7 @@ public final class WarpRegistrar {
         return Base64.getEncoder().encodeToString(data);
     }
 
-    private static String post(String url, String body) throws Exception {
+    private static String post(String url, String cfv, String body) throws Exception {
         HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
         // короткие таймауты: если API режут — не ждём 25с, быстрее уходим в шаблон
         c.setConnectTimeout(5000);
@@ -385,7 +382,7 @@ public final class WarpRegistrar {
         c.setDoOutput(true);
         c.setRequestProperty("Content-Type", "application/json; charset=UTF-8");
         c.setRequestProperty("Accept", "application/json");
-        c.setRequestProperty("CF-Client-Version", CFV);
+        c.setRequestProperty("CF-Client-Version", cfv);
         c.setRequestProperty("User-Agent", UA);
         try {
             OutputStream os = c.getOutputStream();
