@@ -24,12 +24,18 @@ public final class WarpConfig {
     public static WarpConfig parse(String input) {
         if (input == null) throw new IllegalArgumentException("пустой конфиг");
         String raw = input.replace("\r\n", "\n").trim();
+        // поддержка wg:// / wireguard:// ссылки с инлайн-конфигом
+        if (raw.toLowerCase(Locale.ROOT).startsWith("wg://")
+                || raw.toLowerCase(Locale.ROOT).startsWith("wireguard://")) {
+            int nl = raw.indexOf('\n');
+            raw = nl >= 0 ? raw.substring(nl + 1).trim() : "";
+        }
         String low = raw.toLowerCase(Locale.ROOT);
         if (!low.contains("[interface]")) {
-            throw new IllegalArgumentException("нет секции [Interface]");
+            throw new IllegalArgumentException("это не WireGuard/WARP конфиг (нет [Interface])");
         }
         if (!low.contains("[peer]")) {
-            throw new IllegalArgumentException("нет секции [Peer]");
+            throw new IllegalArgumentException("в конфиге нет [Peer]");
         }
         WarpConfig c = new WarpConfig(raw);
         String section = "";

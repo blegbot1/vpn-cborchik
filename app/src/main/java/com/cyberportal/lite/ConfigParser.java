@@ -28,7 +28,10 @@ public final class ConfigParser {
     public static String detect(String raw) {
         String s = raw == null ? "" : raw.trim();
         String low = s.toLowerCase(Locale.ROOT);
-        if (low.contains("[interface]") && (low.contains("privatekey") || low.contains("private key"))) {
+        if (low.startsWith("wg://") || low.startsWith("wireguard://")) {
+            return ConfigItem.TYPE_WARP;
+        }
+        if (low.contains("[interface]") && (low.contains("[peer]") || low.contains("privatekey") || low.contains("private key"))) {
             return ConfigItem.TYPE_WARP;
         }
         if (low.startsWith("vless://") || low.startsWith("vmess://")
@@ -36,7 +39,7 @@ public final class ConfigParser {
                 || low.startsWith("socks://") || low.startsWith("http://")) {
             return ConfigItem.TYPE_XRAY;
         }
-        throw new IllegalArgumentException("неизвестный формат конфига");
+        throw new IllegalArgumentException("неизвестный формат (жду WireGuard/WARP или vless/vmess/trojan/ss)");
     }
 
     public static String nameOf(String raw) {
@@ -453,6 +456,16 @@ public final class ConfigParser {
             String dec = b64(text);
             if (dec.toLowerCase(Locale.ROOT).contains("://")) text = dec;
         }
+        // WireGuard/WARP INI — это один конфиг целиком, а не построчный список.
+        String low = text.toLowerCase(Locale.ROOT);
+        if (low.contains("[interface]")
+                && (low.contains("[peer]") || low.contains("privatekey") || low.contains("private key"))) {
+            try {
+                out.add(new ConfigItem(ConfigItem.TYPE_WARP, wgName(text), text));
+            } catch (Exception ignored) {
+            }
+            return out;
+        }
         for (String line : text.split("\r?\n")) {
             String s = line.trim();
             if (s.isEmpty() || s.startsWith("//") || s.startsWith("#")) continue;
@@ -462,6 +475,25 @@ public final class ConfigParser {
             }
         }
         return out;
+    }
+
+    /** Имя WG-конфига: host из Endpoint, иначе просто «WireGuard». */
+    private static String wgName(String ini) {
+        for (String line : ini.split("\r?\n")) {
+            String t = line.trim();
+            int eq = t.indexOf('=');
+            if (eq < 0) continue;
+            if (!t.substring(0, eq).trim().equalsIgnoreCase("Endpoint")) continue;
+            String ep = t.substring(eq + 1).trim();
+            if (ep.startsWith("[")) {
+                int end = ep.indexOf(']');
+                if (end > 0) return ep.substring(1, end);
+            }
+            int colon = ep.lastIndexOf(':');
+            if (colon > 0) ep = ep.substring(0, colon);
+            if (!ep.isEmpty()) return ep;
+        }
+        return "WireGuard";
     }
 
     /** предел ответа подписки: защита от OOM на жирном/битом URL */

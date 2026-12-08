@@ -197,6 +197,19 @@ public class MainActivity extends Activity {
 
     private final Handler ui = new Handler(Looper.getMainLooper());
 
+    /** Авто-пинг списка, пока открыта вкладка «СЕРВЕРЫ» и приложение на экране. */
+    private static final long AUTO_PING_MS = 45000L;
+    private final Runnable autoPing = new Runnable() {
+        @Override
+        public void run() {
+            if (isFinishing() || isDestroyed()) return;
+            if (currentTab == TAB_SERVERS && !pinging && !items.isEmpty()) {
+                pingExtraServers();
+            }
+            ui.postDelayed(this, AUTO_PING_MS);
+        }
+    };
+
     /** Раз в секунду обновляет «часы» сессии и среднюю скорость. */
     private final Runnable sessionTicker = new Runnable() {
         @Override
@@ -442,7 +455,12 @@ public class MainActivity extends Activity {
         shown.setTranslationY(22f);
         shown.animate().alpha(1f).translationY(0f).setDuration(260)
                 .setInterpolator(new AccelerateDecelerateInterpolator()).start();
-        if (tab == TAB_SERVERS) refreshSelectionUi();
+        if (tab == TAB_SERVERS) {
+            refreshSelectionUi();
+            // как только открыли список — пингуем, дальше раз в 45 с
+            ui.removeCallbacks(autoPing);
+            ui.postDelayed(autoPing, 1200L);
+        }
         if (tab == TAB_VPN) refreshStatus();
     }
 
@@ -782,7 +800,7 @@ public class MainActivity extends Activity {
         extraPingViews.clear();
         extraRows.clear();
         if (items.isEmpty()) {
-            if (extraPingStatus != null) extraPingStatus.setText("серверов нет — добавь ссылку");
+            if (extraPingStatus != null) extraPingStatus.setText("добавь ссылку или конфиг");
             return;
         }
         if (selected < 0) selected = 0;
@@ -884,8 +902,7 @@ public class MainActivity extends Activity {
 
         if (limit < items.size()) {
             TextView more = new TextView(this);
-            more.setText("ПОКАЗАТЬ ЕЩЁ " + Math.min(EXTRA_PAGE, items.size() - limit)
-                    + " ИЗ " + items.size());
+            more.setText("ПОКАЗАТЬ ЕЩЁ");
             more.setTextColor(0xFF8AC8A8);
             more.setTextSize(10);
             more.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
@@ -901,12 +918,11 @@ public class MainActivity extends Activity {
         }
 
         if (extraPingStatus != null) {
-            extraPingStatus.setText("серверов: " + items.size()
-                    + " · тап — выбрать, «ПИНГ» — проверить задержку");
+            extraPingStatus.setText("тап — выбрать сервер · «ПИНГ ВСЕХ» — задержка");
         }
     }
 
-    /** Переключение выбранной строки без пересборки списка. */
+    /** Тап по строке: выбрать сервер и сразу подключиться (движок умеет только WARP). */
     private void selectExtra(int index) {
         if (index < 0 || index >= items.size()) return;
         extraPicked = true;
@@ -916,9 +932,24 @@ public class MainActivity extends Activity {
             LinearLayout old = extraRows.get(prev.raw);
             if (old != null) old.setSelected(false);
         }
-        LinearLayout now = extraRows.get(items.get(index).raw);
-        if (now != null) now.setSelected(true);
+        ConfigItem now = items.get(index);
+        LinearLayout row = extraRows.get(now.raw);
+        if (row != null) row.setSelected(true);
         refreshStatus();
+
+        if (!ConfigItem.TYPE_WARP.equals(now.type)) {
+            toast(itemProtocol(now) + ": движок пока не подключает этот протокол — "
+                    + "работает WARP/WireGuard");
+            return;
+        }
+        if (WarpTunnelService.isRunning() && now.raw.equals(pendingRaw)) {
+            toast("этот WARP уже подключён");
+            return;
+        }
+        generatedWarpRaw = now.raw;
+        saveWarp(now.raw);
+        refreshWarpUi();
+        connectWarp(now.raw);
     }
 
     /** Кэшируемое определение страны: detectCountry делает regex+lookup, дорого на 5000 строк. */
@@ -1194,10 +1225,23 @@ public class MainActivity extends Activity {
                 .getString("warp_dns", WarpRegistrar.DEFAULT_DNS);
     }
 
+    private int warpKeepalive() {
+        return getSharedPreferences(PREFS, MODE_PRIVATE)
+                .getInt("warp_keepalive", WarpRegistrar.DEFAULT_KEEPALIVE);
+    }
+
+    private boolean warpMasking() {
+        return getSharedPreferences(PREFS, MODE_PRIVATE)
+                .getBoolean("warp_mask", true);
+    }
+
     private void updateWarpParamsSummary() {
         if (warpParamsSummary == null) return;
         warpParamsSummary.setText("параметры: MTU " + warpMtu()
-                + " · порт " + warpPort() + " · DNS " + warpDns());
+                + " · порт " + warpPort()
+                + " · keepalive " + warpKeepalive()
+                + " · маскировка " + (warpMasking() ? "вкл" : "выкл")
+                + " · DNS " + warpDns());
     }
 
     private interface ParamPick {
@@ -1250,11 +1294,13 @@ public class MainActivity extends Activity {
         box.addView(hs);
     }
 
-    /** Диалог «Параметры WARP»: MTU / порт / DNS, применяется к следующей генерации. */
+    /** Диалог «Параметры WARP»: MTU / порт / keepalive / маскировка / DNS. */
     private void warpParamsDialog() {
         final SharedPreferences sp = getSharedPreferences(PREFS, MODE_PRIVATE);
         final int[] mtu = {warpMtu()};
         final int[] port = {warpPort()};
+        final int[] ka = {warpKeepalive()};
+        final boolean[] mask = {warpMasking()};
         final String[] dns = {warpDns()};
 
         LinearLayout box = new LinearLayout(this);
@@ -1263,7 +1309,8 @@ public class MainActivity extends Activity {
 
         TextView note = new TextView(this);
         note.setText("WARP — anycast: страна влияет только на метку конфига. "
-                + "MTU 1280 — самый стабильный, 1360/1420 — быстрее.");
+                + "MTU 1280 — стабильнее, 1360 — быстрее, 1420 — риск фрагментации. "
+                + "keepalive 25 держит NAT открытым; маскировка прячет поток от DPI.");
         note.setTextSize(10);
         note.setTypeface(Typeface.MONOSPACE);
         note.setTextColor(Color.parseColor("#FF7A9098"));
@@ -1273,6 +1320,10 @@ public class MainActivity extends Activity {
                 String.valueOf(mtu[0]), v -> mtu[0] = parseIntSafe(v, WarpRegistrar.DEFAULT_MTU));
         addParamRow(box, "ПОРТ", new String[]{"2408", "500", "1701", "4500"},
                 String.valueOf(port[0]), v -> port[0] = parseIntSafe(v, WarpRegistrar.DEFAULT_PORT));
+        addParamRow(box, "KEEPALIVE (С)", new String[]{"0", "15", "25", "50"},
+                String.valueOf(ka[0]), v -> ka[0] = parseIntSafe(v, WarpRegistrar.DEFAULT_KEEPALIVE));
+        addParamRow(box, "МАСКИРОВКА DPI", new String[]{"вкл", "выкл"},
+                mask[0] ? "вкл" : "выкл", v -> mask[0] = "вкл".equals(v));
         addParamRow(box, "DNS", new String[]{"1.1.1.1, 1.0.0.1", "8.8.8.8, 8.8.4.4", "1.1.1.1"},
                 dns[0], v -> dns[0] = v);
 
@@ -1284,10 +1335,13 @@ public class MainActivity extends Activity {
                     sp.edit()
                             .putInt("warp_mtu", mtu[0])
                             .putInt("warp_port", port[0])
+                            .putInt("warp_keepalive", ka[0])
+                            .putBoolean("warp_mask", mask[0])
                             .putString("warp_dns", dns[0])
                             .apply();
                     updateWarpParamsSummary();
-                    toast("параметры WARP: MTU " + mtu[0] + ", порт " + port[0]);
+                    toast("параметры WARP: MTU " + mtu[0] + ", порт " + port[0]
+                            + ", keepalive " + ka[0]);
                 })
                 .show();
     }
@@ -1557,14 +1611,21 @@ public class MainActivity extends Activity {
                 : warpCountry;
         final int mtu = warpMtu();
         final int port = warpPort();
+        final int ka = warpKeepalive();
+        final boolean mask = warpMasking();
         final String dns = warpDns();
-        warpStatus.setText("регистрирую ключ в Cloudflare · " + countryFlag(want) + " "
+        warpStatus.setText("собираю WARP · " + countryFlag(want) + " "
                 + warpCountryName(want) + " · MTU " + mtu + " · порт " + port + "...");
         new Thread(() -> {
             String cfg = null;
             String err = null;
             try {
-                cfg = WarpRegistrar.register(mtu, port, dns);
+                String template = null;
+                try {
+                    template = readAsset("warp_test.conf");
+                } catch (Throwable ignored) {
+                }
+                cfg = WarpRegistrar.register(mtu, port, dns, ka, template, mask);
             } catch (Throwable t) {
                 err = t.getMessage() == null ? t.toString() : t.getMessage();
             }
@@ -1574,7 +1635,7 @@ public class MainActivity extends Activity {
                 btnGenWarp.setEnabled(true);
                 if (outCfg == null) {
                     warpStatus.setText("не удалось сгенерировать: " + outErr);
-                    toast("cloudflare не ответил: " + outErr);
+                    toast("WARP: " + outErr);
                     return;
                 }
                 String label = "WARP · " + countryFlag(want) + " " + warpCountryName(want);
@@ -1621,8 +1682,13 @@ public class MainActivity extends Activity {
     }
 
     private void addConfigItem(ConfigItem item) {
+        // не плодим одинаковые строки: старую версию убираем, новую кладём наверх
+        for (int i = items.size() - 1; i >= 0; i--) {
+            if (items.get(i).raw.equals(item.raw)) items.remove(i);
+        }
         items.add(0, item);
         selected = 0;
+        extraPicked = false;
         Store.save(this, items);
         rebuildExtraServers();
     }
@@ -2200,6 +2266,8 @@ public class MainActivity extends Activity {
         // тикер сессии не должен крутиться в фоне: только на экране
         ui.removeCallbacks(sessionTicker);
         ui.postDelayed(sessionTicker, 1000L);
+        ui.removeCallbacks(autoPing);
+        if (currentTab == TAB_SERVERS) ui.postDelayed(autoPing, 2000L);
         refreshStatus();
         AppLog.i("CPLite/UI", "resumed");
     }
@@ -2216,6 +2284,7 @@ public class MainActivity extends Activity {
         ambientRunning = false;
         resetAmbientViews();
         ui.removeCallbacks(sessionTicker);
+        ui.removeCallbacks(autoPing);
         super.onPause();
     }
 
@@ -2230,6 +2299,7 @@ public class MainActivity extends Activity {
         if (brandGlow != null) brandGlow.cancel();
         if (idlePulse != null) idlePulse.cancel();
         ui.removeCallbacks(sessionTicker);
+        ui.removeCallbacks(autoPing);
         super.onDestroy();
     }
 }

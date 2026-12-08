@@ -123,7 +123,7 @@
                 android:layout_height="wrap_content"
                 android:layout_marginTop="4dp"
                 android:fontFamily="monospace"
-                android:text="серверов нет — добавь ссылку ниже"
+                android:text="список пуст — добавь ссылку или конфиг"
                 android:textColor="#ff5d666b"
                 android:textSize="10sp" />
 

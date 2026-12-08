@@ -11,19 +11,40 @@ import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.security.SecureRandom;
+import java.text.SimpleDateFormat;
+import java.util.ArrayList;
 import java.util.Base64;
+import java.util.Date;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Random;
+import java.util.TimeZone;
 
 /**
- * Локальная регистрация бесплатного WARP-ключа.
+ * Локальная регистрация бесплатного WARP-ключа + офлайн-шаблон AmneziaWG.
  *
  * Генерируем X25519-пару (чистый BigInteger, без внешних библиотек),
- * регистрируем публичный ключ в Cloudflare API и собираем готовый
- * WireGuard INI. Так WARP подключается без мёртвого посредника
- * warp-gen.cyb-portal.org и без заранее зашитого ключа.
+ * пробуем зарегистрировать публичный ключ в Cloudflare API. Если API
+ * недоступен (в РФ часто режут api.cloudflareclient.com) — собираем конфиг
+ * из встроенного шаблона AmneziaWG: там уже есть валидный WARP-ключ и
+ * обфускация (S1..I5), поэтому такой «локальный» WARP реально поднимается
+ * и живёт дольше обычного WireGuard за счёт обхода DPI.
  */
 public final class WarpRegistrar {
 
-    private static final String REG_URL = "https://api.cloudflareclient.com/v0i1909051800/reg";
+    /** Несколько версий API: старые могут отвечать, пока новая режется. */
+    private static final String[] API_URLS = {
+            "https://api.cloudflareclient.com/v0a5641/reg",
+            "https://api.cloudflareclient.com/v0a2158/reg"
+    };
+    private static final String UA = "1.1.1.1/6.38.9-5641 (Android 16.0.0)";
+    private static final String CFV = "a-6.38.9-5641";
+
+    /** Публичный ключ WARP-пира Cloudflare. */
+    public static final String WARP_PEER_KEY = "bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo=";
+    public static final String DEFAULT_ENDPOINT_HOST = "engage.cloudflareclient.com";
 
     /** Curve25519: p = 2^255 - 19, a24 = 121665. */
     private static final BigInteger P = BigInteger.ONE.shiftLeft(255).subtract(BigInteger.valueOf(19));
@@ -37,106 +58,249 @@ public final class WarpRegistrar {
 
     public static final int DEFAULT_MTU = 1280;
     public static final int DEFAULT_PORT = 2408;
+    public static final int DEFAULT_KEEPALIVE = 25;
     public static final String DEFAULT_DNS = "1.1.1.1, 1.0.0.1";
 
-    /** Регистрирует новый ключ и возвращает текст WARP-конфига. */
     public static String register() throws Exception {
-        return register(DEFAULT_MTU, DEFAULT_PORT, DEFAULT_DNS);
+        return register(DEFAULT_MTU, DEFAULT_PORT, DEFAULT_DNS, DEFAULT_KEEPALIVE, null, false);
+    }
+
+    public static String register(int mtu, int port, String dns) throws Exception {
+        return register(mtu, port, dns, DEFAULT_KEEPALIVE, null, false);
     }
 
     /**
-     * @param mtu  MTU интерфейса (1280 безопасный, 1360/1420 быстрее)
-     * @param port первый порт peer'а (WARP: 2408/500/1701/4500)
-     * @param dns  список DNS через запятую
+     * @param mtu        MTU интерфейса (1280 безопасный, 1360/1420 быстрее)
+     * @param port       порт peer'а (WARP: 2408/500/1701/4500)
+     * @param dns        список DNS через запятую
+     * @param keepalive  PersistentKeepalive (0 — выкл, 15/25/50)
+     * @param template   встроенный AmneziaWG-шаблон (fallback, может быть null)
+     * @param masking    добавить маскировочные пакеты (Jc/Jmin/Jmax/I1..I5) из шаблона
+     * @return готовый INI-конфиг
      */
-    public static String register(int mtu, int port, String dns) throws Exception {
+    public static String register(int mtu, int port, String dns, int keepalive,
+                                  String template, boolean masking) throws Exception {
+        int safeMtu = mtu >= 576 && mtu <= 9000 ? mtu : DEFAULT_MTU;
+        int safePort = port > 0 && port < 65536 ? port : DEFAULT_PORT;
+        int safeKa = keepalive < 0 ? DEFAULT_KEEPALIVE : Math.min(keepalive, 3600);
+        String safeDns = dns == null || dns.trim().isEmpty() ? DEFAULT_DNS : dns.trim();
+
+        String priv = "";
+        String address = "";
+        String peerKey = WARP_PEER_KEY;
+        String reserved = "";
+        String endpointHost = DEFAULT_ENDPOINT_HOST;
+        boolean cloud = false;
+
+        CloudResult cr = null;
+        try {
+            cr = tryCloudflare(safeMtu);
+        } catch (Throwable ignore) {
+        }
+        if (cr != null) {
+            priv = cr.privateKey;
+            address = cr.address;
+            peerKey = cr.peerKey;
+            reserved = cr.reserved;
+            endpointHost = cr.endpointHost;
+            cloud = true;
+        }
+
+        // офлайн-шаблон: берём его ключ/адрес/пира, если регистрация не прошла
+        String tpl = template == null ? "" : template;
+        if (!cloud) {
+            String tp = field(tpl, "PrivateKey");
+            String ta = field(tpl, "Address");
+            String tk = field(tpl, "PublicKey");
+            String tr = field(tpl, "Reserved");
+            if (!tp.isEmpty()) priv = tp;
+            if (!ta.isEmpty()) address = ta;
+            if (!tk.isEmpty()) peerKey = tk;
+            if (!tr.isEmpty()) reserved = tr;
+            String ep = field(tpl, "Endpoint");
+            if (!ep.isEmpty()) endpointHost = hostOnly(ep);
+            if (priv.isEmpty()) {
+                throw new IllegalStateException("cloudflare недоступен, а шаблон без PrivateKey");
+            }
+        }
+
+        List<String> awg = buildAwg(tpl, masking);
+
+        StringBuilder sb = new StringBuilder();
+        sb.append("[Interface]\n");
+        sb.append("PrivateKey = ").append(priv).append('\n');
+        if (!address.isEmpty()) sb.append("Address = ").append(address).append('\n');
+        sb.append("DNS = ").append(safeDns).append('\n');
+        sb.append("MTU = ").append(safeMtu).append('\n');
+        for (String line : awg) sb.append(line).append('\n');
+        sb.append('\n');
+        sb.append("[Peer]\n");
+        sb.append("PublicKey = ").append(peerKey).append('\n');
+        sb.append("AllowedIPs = 0.0.0.0/0, ::/0\n");
+        sb.append("Endpoint = ").append(endpointHost).append(':').append(safePort).append('\n');
+        if (safeKa > 0) sb.append("PersistentKeepalive = ").append(safeKa).append('\n');
+        if (!reserved.isEmpty()) sb.append("Reserved = ").append(reserved).append('\n');
+        return sb.toString();
+    }
+
+    /** Итог удачной регистрации в Cloudflare. */
+    private static final class CloudResult {
+        String privateKey = "";
+        String address = "";
+        String peerKey = WARP_PEER_KEY;
+        String reserved = "";
+        String endpointHost = DEFAULT_ENDPOINT_HOST;
+    }
+
+    private static CloudResult tryCloudflare(int mtu) throws Exception {
         SecureRandom rnd = new SecureRandom();
-        byte[] priv = new byte[32];
-        rnd.nextBytes(priv);
+        byte[] privBytes = new byte[32];
+        rnd.nextBytes(privBytes);
         byte[] base = new byte[32];
         base[0] = 9;
-        byte[] pub = x25519(priv, base);
+        byte[] pub = x25519(privBytes, base);
 
         JSONObject body = new JSONObject()
                 .put("key", b64(pub))
-                .put("install_id", "")
                 .put("fcm_token", "")
-                .put("tos", "2021-09-14T00:00:00.000Z")
+                .put("install_id", "")
+                .put("locale", "en_US")
                 .put("model", "PC")
-                .put("type", "Android")
-                .put("locale", "en_US");
+                .put("tos", nowRfc3339())
+                .put("serial_number", "")
+                .put("os_version", "16.0.0")
+                .put("key_type", "curve25519")
+                .put("tunnel_type", "wireguard");
 
-        JSONObject root = new JSONObject(post(REG_URL, body.toString()));
-        if (!root.optBoolean("success", false)) {
-            throw new IllegalStateException("cloudflare: " + root.optJSONArray("errors"));
+        JSONObject root = null;
+        Exception last = null;
+        for (String url : API_URLS) {
+            try {
+                root = new JSONObject(post(url, body.toString()));
+                if (root.optBoolean("success", false)) break;
+                last = new IllegalStateException("cloudflare: " + root.optJSONArray("errors"));
+                root = null;
+            } catch (Exception e) {
+                last = e;
+                root = null;
+            }
         }
-        JSONObject result = root.getJSONObject("result");
-        JSONObject config = result.getJSONObject("config");
+        if (root == null) {
+            throw last == null ? new IllegalStateException("cloudflare недоступен") : last;
+        }
 
-        JSONObject interfaceCfg = config.optJSONObject("interface");
-        JSONObject addrs = interfaceCfg == null ? null : interfaceCfg.optJSONObject("addresses");
+        CloudResult r = new CloudResult();
+        r.privateKey = b64(privBytes);
+
+        JSONObject result = root.getJSONObject("result");
+        JSONObject config = result.optJSONObject("config");
+        if (config == null) config = result;
+
+        JSONObject iface = config.optJSONObject("interface");
+        JSONObject addrs = iface == null ? null : iface.optJSONObject("addresses");
         String v4 = addrs == null ? "" : addrs.optString("v4", "");
         String v6 = addrs == null ? "" : addrs.optString("v6", "");
-
-        JSONArray peers = config.optJSONArray("peers");
-        JSONObject peer = peers != null && peers.length() > 0 ? peers.getJSONObject(0) : null;
-        if (peer == null) throw new IllegalStateException("cloudflare: нет peer");
-
-        String peerPub = peer.optString("public_key", "");
-        if (peerPub.isEmpty()) {
-            peerPub = "bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo=";
-        }
-
-        // WARP требует Reserved (3 байта из client_id), иначе handshake
-        // уходит в никуда: Cloudflare молча дропает пакеты.
-        String reserved = "";
-        String clientId = config.optString("client_id", "");
-        if (clientId.isEmpty()) clientId = result.optString("client_id", "");
-        if (!clientId.isEmpty()) {
-            try {
-                byte[] cid = Base64.getDecoder().decode(clientId);
-                if (cid.length >= 3) {
-                    reserved = (cid[0] & 0xFF) + ", " + (cid[1] & 0xFF) + ", " + (cid[2] & 0xFF);
-                }
-            } catch (Throwable ignored) {
-            }
-        }
-
-        String endpoint = "162.159.192.1:" + port;
-        JSONObject ep = peer.optJSONObject("endpoint");
-        if (ep != null) {
-            String ev4 = ep.optString("v4", "");
-            String host = ep.optString("host", "");
-            if (!ev4.isEmpty()) {
-                int colon = ev4.lastIndexOf(':');
-                endpoint = (colon > 0 ? ev4.substring(0, colon) : ev4) + ":" + port;
-            } else if (!host.isEmpty()) {
-                int colon = host.lastIndexOf(':');
-                endpoint = (colon > 0 ? host.substring(0, colon) : host) + ":" + port;
-            }
-        }
-
         StringBuilder addr = new StringBuilder();
         if (!v4.isEmpty()) addr.append(v4).append("/32");
         if (!v6.isEmpty()) {
             if (addr.length() > 0) addr.append(", ");
             addr.append(v6).append("/128");
         }
+        r.address = addr.toString();
 
-        StringBuilder sb = new StringBuilder();
-        sb.append("[Interface]\n");
-        sb.append("PrivateKey = ").append(b64(priv)).append('\n');
-        if (addr.length() > 0) sb.append("Address = ").append(addr).append('\n');
-        sb.append("DNS = ").append(dns == null || dns.trim().isEmpty() ? DEFAULT_DNS : dns).append('\n');
-        sb.append("MTU = ").append(mtu <= 0 ? DEFAULT_MTU : mtu).append('\n');
-        sb.append('\n');
-        sb.append("[Peer]\n");
-        sb.append("PublicKey = ").append(peerPub).append('\n');
-        sb.append("AllowedIPs = 0.0.0.0/0, ::/0\n");
-        sb.append("Endpoint = ").append(endpoint).append('\n');
-        if (!reserved.isEmpty()) sb.append("Reserved = ").append(reserved).append('\n');
-        sb.append("PersistentKeepalive = 25\n");
-        return sb.toString();
+        JSONArray peers = config.optJSONArray("peers");
+        JSONObject peer = peers != null && peers.length() > 0 ? peers.getJSONObject(0) : null;
+        if (peer != null) {
+            String pk = peer.optString("public_key", "");
+            if (!pk.isEmpty()) r.peerKey = pk;
+            JSONObject ep = peer.optJSONObject("endpoint");
+            if (ep != null) {
+                String ev4 = ep.optString("v4", "");
+                String host = ep.optString("host", "");
+                if (!ev4.isEmpty()) r.endpointHost = hostOnly(ev4);
+                else if (!host.isEmpty()) r.endpointHost = hostOnly(host);
+            }
+        }
+
+        String clientId = config.optString("client_id", "");
+        if (clientId.isEmpty()) clientId = result.optString("client_id", "");
+        if (!clientId.isEmpty()) {
+            try {
+                byte[] cid = Base64.getDecoder().decode(clientId);
+                if (cid.length >= 3) {
+                    r.reserved = (cid[0] & 0xFF) + ", " + (cid[1] & 0xFF) + ", " + (cid[2] & 0xFF);
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        if (r.endpointHost.isEmpty()) r.endpointHost = DEFAULT_ENDPOINT_HOST;
+        return r;
+    }
+
+    // ------------------------------------------------------------ AmneziaWG
+
+    private static final String[] AWG_KEYS = {
+            "S1", "S2", "S3", "S4", "Jc", "Jmin", "Jmax", "H1", "H2", "H3", "H4",
+            "I1", "I2", "I3", "I4", "I5"
+    };
+
+    private static List<String> buildAwg(String template, boolean masking) {
+        List<String> out = new ArrayList<>();
+        if (template == null || template.trim().isEmpty()) return out;
+
+        if (masking) {
+            // забираем обфускацию из шаблона, но S1..S4 всегда 0:
+            // Cloudflare — обычный WireGuard, любой префикс в handshake его ломает.
+            // Jc/I-пакеты — отдельные мусорные датаграммы, сервер их просто игнорирует,
+            // зато DPI видит «не WireGuard» и реже режет поток.
+            for (String k : AWG_KEYS) {
+                String v = field(template, k);
+                if (v.isEmpty()) continue;
+                if (k.startsWith("S")) v = "0";
+                out.add(k + " = " + v);
+            }
+            return out;
+        }
+
+        // без маскировки — только типы сообщений: H1..H4. если их нет, обычный WG.
+        for (int i = 1; i <= 4; i++) {
+            String v = field(template, "H" + i);
+            if (!v.isEmpty()) out.add("H" + i + " = " + v);
+        }
+        return out;
+    }
+
+    // ------------------------------------------------------------ helpers
+
+    private static String field(String ini, String key) {
+        if (ini == null) return "";
+        for (String line : ini.replace("\r\n", "\n").split("\n")) {
+            String t = line.trim();
+            int eq = t.indexOf('=');
+            if (eq < 0) continue;
+            if (t.substring(0, eq).trim().equalsIgnoreCase(key)) {
+                return t.substring(eq + 1).trim();
+            }
+        }
+        return "";
+    }
+
+    /** "1.2.3.4:2408" -> "1.2.3.4", "[::1]:500" -> "::1". */
+    private static String hostOnly(String hp) {
+        String v = hp.trim();
+        if (v.startsWith("[")) {
+            int end = v.indexOf(']');
+            if (end > 0) return v.substring(1, end);
+        }
+        int colon = v.lastIndexOf(':');
+        if (colon > 0 && v.indexOf(':') == colon) return v.substring(0, colon);
+        return v;
+    }
+
+    private static String nowRfc3339() {
+        SimpleDateFormat f = new SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.ROOT);
+        f.setTimeZone(TimeZone.getTimeZone("UTC"));
+        return f.format(new Date());
     }
 
     // ------------------------------------------------------------ X25519 (RFC 7748)
@@ -211,14 +375,15 @@ public final class WarpRegistrar {
 
     private static String post(String url, String body) throws Exception {
         HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
-        c.setConnectTimeout(20000);
-        c.setReadTimeout(25000);
+        // короткие таймауты: если API режут — не ждём 25с, быстрее уходим в шаблон
+        c.setConnectTimeout(5000);
+        c.setReadTimeout(7000);
         c.setRequestMethod("POST");
         c.setDoOutput(true);
         c.setRequestProperty("Content-Type", "application/json; charset=UTF-8");
         c.setRequestProperty("Accept", "application/json");
-        c.setRequestProperty("CF-Client-Version", "a-6.11-2223");
-        c.setRequestProperty("User-Agent", "okhttp/3.12.1");
+        c.setRequestProperty("CF-Client-Version", CFV);
+        c.setRequestProperty("User-Agent", UA);
         try {
             OutputStream os = c.getOutputStream();
             os.write(body.getBytes(StandardCharsets.UTF_8));
