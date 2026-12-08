@@ -34,6 +34,7 @@ import android.widget.LinearLayout;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import com.cybportal.bs.ConnectRingView;
 import com.cybportal.bs.NeonEdgeView;
 import com.cybportal.bs.OrbitRingView;
 import com.cybportal.bs.TrafficGraphView;
@@ -45,6 +46,7 @@ import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -70,8 +72,6 @@ public class MainActivity extends Activity {
     public static final String EXTRA_PEER = "peer";
 
     private static final String PREFS = "cyberportal_lite";
-    private static final String SUBS_BASE = "https://warp-gen.cyb-portal.org/CP-";
-    private static final int SUBS_MAX = 44;
     private static final int REQ_WARP_FILE = 91;
 
     private static final String[] WARP_COUNTRIES = {
@@ -94,7 +94,8 @@ public class MainActivity extends Activity {
     private TextView extraPingStatus;
     private TextView btnPingExtra;
     private final List<ConfigItem> items = new ArrayList<>();
-    private final Map<String, Long> extraPings = new LinkedHashMap<>();
+    private final Map<String, Long> extraPings =
+            java.util.Collections.synchronizedMap(new LinkedHashMap<>());
     private boolean pinging = false;
     private int selected = 0;
 
@@ -114,6 +115,7 @@ public class MainActivity extends Activity {
     private ImageView powerIcon;
     private OrbitRingView orbitRing;
     private NeonEdgeView neonEdge;
+    private ConnectRingView connectRing;
     private TrafficGraphView trafficGraph;
     private TextView brandTitle;
 
@@ -148,9 +150,12 @@ public class MainActivity extends Activity {
 
     /* subscriptions */
     private TextView btnSubs;
-    private TextView btnSubsAll;
     private TextView subsStatus;
-    private LinearLayout subListContainer;
+    private final Map<String, TextView> extraPingViews = new LinkedHashMap<>();
+    private final Map<String, LinearLayout> extraRows = new LinkedHashMap<>();
+    private final Map<String, String> countryCache = new HashMap<>();
+    private static final int EXTRA_PAGE = 200;
+    private int extraVisible = EXTRA_PAGE;
 
     private String selection = "auto";
     private final Map<String, Integer> countryCounts = new LinkedHashMap<>();
@@ -212,8 +217,11 @@ public class MainActivity extends Activity {
                 lastHandshake = intent.getLongExtra(EXTRA_HS, lastHandshake);
                 String peer = intent.getStringExtra(EXTRA_PEER);
                 if (peer != null && !peer.isEmpty()) lastPeer = peer;
-                if (trafficGraph != null) trafficGraph.push(statRx, statTx);
-                refreshStatus();
+                // скрытая вкладка не должна дёргать график и перекрашивать карточку
+                if (currentTab == TAB_VPN) {
+                    if (trafficGraph != null) trafficGraph.push(statRx, statTx);
+                    refreshStatus();
+                }
                 return;
             }
             String msg = intent.getStringExtra(EXTRA_MSG);
@@ -271,6 +279,7 @@ public class MainActivity extends Activity {
         powerIcon = findViewById(R.id.power_icon);
         orbitRing = findViewById(R.id.orbit_ring);
         neonEdge = findViewById(R.id.neon_edge);
+        connectRing = findViewById(R.id.connect_ring);
         trafficGraph = findViewById(R.id.traffic_graph);
         brandTitle = findViewById(R.id.brand_title);
 
@@ -302,9 +311,7 @@ public class MainActivity extends Activity {
         warpCountryRow = findViewById(R.id.warp_country_row);
 
         btnSubs = findViewById(R.id.btn_subs);
-        btnSubsAll = findViewById(R.id.btn_subs_all);
         subsStatus = findViewById(R.id.subs_status);
-        subListContainer = findViewById(R.id.sub_list_container);
 
         screens = new LinearLayout[]{
                 findViewById(R.id.screen_vpn),
@@ -358,7 +365,6 @@ public class MainActivity extends Activity {
         if (items.isEmpty()) preloadDefaultWarp();
         rebuildExtraServers();
         rebuildWarpList();
-        renderSubsCache();
         showTab(TAB_VPN);
         startAmbientAnimations();
         startBrandGlow();
@@ -366,6 +372,8 @@ public class MainActivity extends Activity {
         refreshWarpUi();
         selfTest();
         ui.postDelayed(sessionTicker, 1000L);
+        // подписки проверяются сами, в фоне, после того как UI уже отрисован
+        ui.postDelayed(() -> refreshSubscriptions(false), 2500L);
 
         IntentFilter filter = new IntentFilter(ACTION_STATE);
         filter.addAction(ACTION_STATS);
@@ -422,6 +430,7 @@ public class MainActivity extends Activity {
         shown.animate().alpha(1f).translationY(0f).setDuration(260)
                 .setInterpolator(new AccelerateDecelerateInterpolator()).start();
         if (tab == TAB_SERVERS) refreshSelectionUi();
+        if (tab == TAB_VPN) refreshStatus();
     }
 
     /* ---------------- анимации ---------------- */
@@ -726,17 +735,22 @@ public class MainActivity extends Activity {
     private void rebuildExtraServers() {
         if (extraServerContainer == null) return;
         extraServerContainer.removeAllViews();
+        extraPingViews.clear();
+        extraRows.clear();
         if (items.isEmpty()) {
             if (extraPingStatus != null) extraPingStatus.setText("серверов нет — добавь ссылку");
             return;
         }
         if (selected < 0) selected = 0;
         if (selected >= items.size()) selected = items.size() - 1;
+        if (extraVisible < EXTRA_PAGE) extraVisible = EXTRA_PAGE;
 
-        for (int i = 0; i < items.size(); i++) {
+        final int limit = Math.min(items.size(), extraVisible);
+        for (int i = 0; i < limit; i++) {
             final int index = i;
             final ConfigItem item = items.get(i);
-            final String code = detectCountry(item);
+            final String code = countryCache.containsKey(item.raw)
+                    ? countryCache.get(item.raw) : cacheCountry(item);
             final String[] hp = hostPort(item);
             Long ping = extraPings.get(item.raw);
 
@@ -767,7 +781,7 @@ public class MainActivity extends Activity {
             TextView title = new TextView(this);
             String where = code == null ? "Сервер" : countryName(code, new Locale("ru"));
             title.setText(where + "   ·   " + itemProtocol(item));
-            title.setTextColor(Color.parseColor("#FFE8F4F6"));
+            title.setTextColor(0xFFE8F4F6);
             title.setTextSize(13);
             title.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
             title.setMaxLines(1);
@@ -783,7 +797,7 @@ public class MainActivity extends Activity {
                 tail += "   —   " + item.name;
             }
             sub.setText(tail);
-            sub.setTextColor(Color.parseColor("#FF7A9098"));
+            sub.setTextColor(0xFF7A9098);
             sub.setTextSize(10);
             sub.setTypeface(Typeface.MONOSPACE);
             sub.setMaxLines(1);
@@ -798,24 +812,12 @@ public class MainActivity extends Activity {
             pingView.setGravity(Gravity.CENTER_VERTICAL);
             pingView.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
             pingView.setTextSize(12);
-            if (ping == null) {
-                pingView.setText("—");
-                pingView.setTextColor(Color.parseColor("#FF5A6470"));
-            } else if (ping < 0) {
-                pingView.setText("нет");
-                pingView.setTextColor(Color.parseColor("#FFB09090"));
-            } else {
-                pingView.setText(ping + " мс");
-                pingView.setTextColor(Color.parseColor(ping < 120 ? "#FF4BFFD8"
-                        : (ping < 260 ? "#FFF3C969" : "#FFE09080")));
-            }
+            stylePing(pingView, ping);
+            extraPingViews.put(item.raw, pingView);
+            extraRows.put(item.raw, row);
             row.addView(pingView);
 
-            row.setOnClickListener(v -> {
-                selected = index;
-                rebuildExtraServers();
-                refreshStatus();
-            });
+            row.setOnClickListener(v -> selectExtra(index));
             extraServerContainer.addView(row);
 
             View divider = new View(this);
@@ -824,15 +826,82 @@ public class MainActivity extends Activity {
             dlp.setMarginStart(dp(44));
             dlp.setMarginEnd(dp(10));
             divider.setLayoutParams(dlp);
-            divider.setBackgroundColor(Color.parseColor("#1A2226"));
+            divider.setBackgroundColor(0x1A2226);
             extraServerContainer.addView(divider);
         }
+
+        if (limit < items.size()) {
+            TextView more = new TextView(this);
+            more.setText("ПОКАЗАТЬ ЕЩЁ " + Math.min(EXTRA_PAGE, items.size() - limit)
+                    + " ИЗ " + items.size());
+            more.setTextColor(0xFF8AC8A8);
+            more.setTextSize(10);
+            more.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+            more.setGravity(Gravity.CENTER);
+            more.setPadding(0, dp(10), 0, dp(10));
+            more.setClickable(true);
+            more.setFocusable(true);
+            more.setOnClickListener(v -> {
+                extraVisible = Math.min(items.size(), extraVisible + EXTRA_PAGE);
+                rebuildExtraServers();
+            });
+            extraServerContainer.addView(more);
+        }
+
         if (extraPingStatus != null) {
             extraPingStatus.setText("серверов: " + items.size()
                     + " · тап — выбрать, «ПИНГ» — проверить задержку");
         }
     }
 
+    /** Переключение выбранной строки без пересборки списка. */
+    private void selectExtra(int index) {
+        if (index < 0 || index >= items.size()) return;
+        ConfigItem prev = (selected >= 0 && selected < items.size()) ? items.get(selected) : null;
+        selected = index;
+        if (prev != null) {
+            LinearLayout old = extraRows.get(prev.raw);
+            if (old != null) old.setSelected(false);
+        }
+        LinearLayout now = extraRows.get(items.get(index).raw);
+        if (now != null) now.setSelected(true);
+        refreshStatus();
+    }
+
+    /** Кэшируемое определение страны: detectCountry делает regex+lookup, дорого на 5000 строк. */
+    private String cacheCountry(ConfigItem item) {
+        String code;
+        try {
+            code = detectCountry(item);
+        } catch (Throwable t) {
+            code = null;
+        }
+        if (countryCache.size() > 6000) countryCache.clear();
+        countryCache.put(item.raw, code);
+        return code;
+    }
+
+    /** Отрисовка значения пинга без пересоздания строки. */
+    private void stylePing(TextView v, Long ping) {
+        if (v == null) return;
+        if (ping == null) {
+            v.setText("—");
+            v.setTextColor(Color.parseColor("#FF5A6470"));
+        } else if (ping < 0) {
+            v.setText("нет");
+            v.setTextColor(Color.parseColor("#FFB09090"));
+        } else {
+            v.setText(ping + " мс");
+            v.setTextColor(Color.parseColor(ping < 120 ? "#FF4BFFD8"
+                    : (ping < 260 ? "#FFF3C969" : "#FFE09080")));
+        }
+    }
+
+    /**
+     * Пингует ВСЕ серверы списка (WARP + ручные + из подписок) параллельно.
+     * Результат прилетает построчно, без пересборки списка — так нет дёрганья
+     * и лагов на экране серверов.
+     */
     private void pingExtraServers() {
         if (pinging) {
             toast("пинг уже проверяется");
@@ -844,12 +913,19 @@ public class MainActivity extends Activity {
         }
         pinging = true;
         if (btnPingExtra != null) btnPingExtra.setAlpha(0.5f);
-        if (extraPingStatus != null) extraPingStatus.setText("проверка пинга...");
+        if (extraPingStatus != null) extraPingStatus.setText("проверка пинга: 0/" + items.size());
         final List<ConfigItem> snapshot = new ArrayList<>(items);
+        final Set<String> visible = new HashSet<>(extraPingViews.keySet());
         new Thread(() -> {
-            final Map<String, Long> done = new LinkedHashMap<>();
+            final int total = snapshot.size();
+            final java.util.concurrent.atomic.AtomicInteger done =
+                    new java.util.concurrent.atomic.AtomicInteger();
+            final java.util.concurrent.atomic.AtomicInteger ok =
+                    new java.util.concurrent.atomic.AtomicInteger();
+            final java.util.concurrent.atomic.AtomicInteger shown =
+                    new java.util.concurrent.atomic.AtomicInteger();
             java.util.concurrent.ExecutorService pool =
-                    java.util.concurrent.Executors.newFixedThreadPool(8);
+                    java.util.concurrent.Executors.newFixedThreadPool(Math.min(32, Math.max(2, total)));
             for (final ConfigItem item : snapshot) {
                 pool.submit(() -> {
                     String[] hp = hostPort(item);
@@ -860,28 +936,39 @@ public class MainActivity extends Activity {
                             if (!hp[1].isEmpty()) port = Integer.parseInt(hp[1]);
                         } catch (Exception ignored) {
                         }
-                        ms = Stats.pingTcp(hp[0], port, 1400);
+                        ms = Stats.pingTcp(hp[0], port, 1200);
                     }
-                    synchronized (done) {
-                        done.put(item.raw, ms);
+                    if (ms >= 0) ok.incrementAndGet();
+                    extraPings.put(item.raw, ms);
+                    final int n = done.incrementAndGet();
+                    // UI трогаем только для видимых строк и редкого прогресса,
+                    // иначе 5000 сообщений в main looper = фризы
+                    final boolean onScreen = visible.contains(item.raw);
+                    if (onScreen || n == total) {
+                        final long result = ms;
+                        runOnUiThread(() -> {
+                            if (onScreen) stylePing(extraPingViews.get(item.raw), result);
+                            if (extraPingStatus != null && (onScreen || n == total)) {
+                                int s = shown.incrementAndGet();
+                                if (s % 20 == 0 || n == total) {
+                                    extraPingStatus.setText("проверка пинга: " + n + "/" + total);
+                                }
+                            }
+                        });
                     }
                 });
             }
             pool.shutdown();
             try {
-                pool.awaitTermination(45, java.util.concurrent.TimeUnit.SECONDS);
+                pool.awaitTermination(120, java.util.concurrent.TimeUnit.SECONDS);
             } catch (InterruptedException ignored) {
             }
-            final Map<String, Long> result = done;
+            final int answered = ok.get();
             runOnUiThread(() -> {
-                extraPings.putAll(result);
                 pinging = false;
                 if (btnPingExtra != null) btnPingExtra.setAlpha(1f);
-                rebuildExtraServers();
-                int ok = 0;
-                for (Long v : result.values()) if (v != null && v >= 0) ok++;
                 if (extraPingStatus != null) {
-                    extraPingStatus.setText("пинг: ответили " + ok + " из " + result.size());
+                    extraPingStatus.setText("пинг: ответили " + answered + " из " + total);
                 }
             });
         }, "extra-ping").start();
@@ -1633,6 +1720,7 @@ public class MainActivity extends Activity {
     /** Живая сводка сессии: время, канал, средняя/пиковая скорость, объёмы. */
     private void updateSession() {
         if (sessionUptime == null) return;
+        if (currentTab != TAB_VPN) return;
         boolean on = WarpTunnelService.isRunning() || EngineVpnService.isRunning();
         boolean busy = connecting && !on;
 
@@ -1736,6 +1824,10 @@ public class MainActivity extends Activity {
         updateSession();
         if (orbitRing != null) orbitRing.setActive(on || busy);
         if (neonEdge != null) neonEdge.setActive(on || busy);
+        if (connectRing != null) {
+            connectRing.setState(on ? ConnectRingView.CONNECTED
+                    : (busy ? ConnectRingView.CONNECTING : ConnectRingView.IDLE));
+        }
         setAmbient(on || busy);
     }
 
@@ -1814,215 +1906,122 @@ public class MainActivity extends Activity {
     }
 
     private void loadSub(String url) {
-        if (url.isEmpty()) return;
-        getSharedPreferences(PREFS, MODE_PRIVATE).edit().putString("sub_url", url).apply();
-        appendLog("подписка: загрузка...");
-        new Thread(() -> {
-            try {
-                String body = ConfigParser.httpGet(url);
-                List<ConfigItem> got = ConfigParser.parseMany(body);
-                runOnUiThread(() -> {
-                    if (got.isEmpty()) {
-                        toast("в подписке нет конфигов");
-                        return;
-                    }
-                    items.addAll(got);
-                    selected = items.size() - got.size();
-                    Store.save(this, items);
-                    rebuildExtraServers();
-                    appendLog("подписка: +" + got.size() + " конфигов");
-                    refreshStatus();
-                });
-            } catch (Throwable t) {
-                runOnUiThread(() -> toast("подписка: " + t));
-            }
-        }, "sub").start();
+        if (url == null || url.trim().isEmpty()) return;
+        rememberSubUrl(url.trim());
+        refreshSubscriptions(true);
     }
 
-    /* ---------------- подписки CP-001…CP-064 ---------------- */
+    /* ---------------- подписки (автообновление) ---------------- */
 
     private void setupSubs() {
-        if (btnSubs == null) return;
-        btnSubs.setOnClickListener(v -> loadSubscriptions());
-        btnSubsAll.setOnClickListener(v -> importAllSubs());
+        if (btnSubs != null) btnSubs.setOnClickListener(v -> refreshSubscriptions(true));
+        updateSubsStatus(subUrls().size());
     }
 
-    private String subCode(int n) {
-        return "CP-" + String.format(Locale.ROOT, "%03d", n);
-    }
-
-    private String subUrl(int n) {
-        return SUBS_BASE + String.format(Locale.ROOT, "%03d", n);
-    }
-
-    private JSONObject subsCache() {
+    private List<String> subUrls() {
+        List<String> out = new ArrayList<>();
+        SharedPreferences sp = getSharedPreferences(PREFS, MODE_PRIVATE);
         try {
-            String s = getSharedPreferences(PREFS, MODE_PRIVATE).getString("subs_cache", "");
-            if (s == null || s.isEmpty()) return new JSONObject();
-            return new JSONObject(s);
-        } catch (Exception e) {
-            return new JSONObject();
+            String s = sp.getString("sub_urls", "");
+            if (s != null && !s.isEmpty()) {
+                JSONArray a = new JSONArray(s);
+                for (int i = 0; i < a.length(); i++) {
+                    String u = a.optString(i, "").trim();
+                    if (!u.isEmpty() && !out.contains(u)) out.add(u);
+                }
+            }
+        } catch (Exception ignored) {
         }
+        // миграция старого одиночного URL
+        String legacy = sp.getString("sub_url", "");
+        if (legacy != null) {
+            legacy = legacy.trim();
+            if (!legacy.isEmpty() && !out.contains(legacy)) out.add(legacy);
+        }
+        return out;
+    }
+
+    private void saveSubUrls(List<String> urls) {
+        JSONArray a = new JSONArray();
+        for (String u : urls) a.put(u);
+        getSharedPreferences(PREFS, MODE_PRIVATE).edit().putString("sub_urls", a.toString()).apply();
+    }
+
+    private void rememberSubUrl(String url) {
+        if (url == null || url.trim().isEmpty()) return;
+        List<String> urls = subUrls();
+        if (!urls.contains(url)) {
+            urls.add(url);
+            saveSubUrls(urls);
+        }
+        getSharedPreferences(PREFS, MODE_PRIVATE).edit().putString("sub_url", url).apply();
+        updateSubsStatus(urls.size());
+    }
+
+    private void updateSubsStatus(int n) {
+        if (subsStatus == null) return;
+        if (n <= 0) subsStatus.setText("подписки: нет · добавь кнопкой «ПОДПИСКА»");
+        else subsStatus.setText("подписки: " + n + " · обновляются автоматически");
     }
 
     private volatile boolean subsLoading = false;
+    private static final long SUBS_TTL_MS = 15L * 60L * 1000L;
 
-    /** проверяем все CP-001…CP-064 и показываем, где сколько конфигов */
-    private void loadSubscriptions() {
+    /**
+     * Проверяет все добавленные подписки в фоне: новые конфиги вливаются без
+     * пересоздания списка, поэтому UI не лагает. Сама вызывается при старте
+     * (не чаще раза в 15 минут) и по кнопке «ОБНОВИТЬ».
+     */
+    private void refreshSubscriptions(boolean manual) {
         if (subsLoading) {
-            toast("списки уже проверяются");
+            if (manual) toast("подписки уже проверяются");
+            return;
+        }
+        final List<String> urls = subUrls();
+        if (urls.isEmpty()) {
+            updateSubsStatus(0);
+            if (manual) toast("подписок нет — добавь кнопкой «ПОДПИСКА»");
+            return;
+        }
+        long last = getSharedPreferences(PREFS, MODE_PRIVATE).getLong("subs_last_refresh", 0L);
+        if (!manual && System.currentTimeMillis() - last < SUBS_TTL_MS) {
+            updateSubsStatus(urls.size());
             return;
         }
         subsLoading = true;
-        subsStatus.setText("проверка подписок 001…" + SUBS_MAX + "...");
-        btnSubs.setAlpha(0.5f);
-        btnSubsAll.setAlpha(0.5f);
-        new Thread(() -> {
-            JSONObject out = new JSONObject();
-            java.util.concurrent.ExecutorService pool =
-                    java.util.concurrent.Executors.newFixedThreadPool(6);
-            List<java.util.concurrent.Future<?>> futures = new ArrayList<>();
-            for (int n = 1; n <= SUBS_MAX; n++) {
-                final int num = n;
-                futures.add(pool.submit(() -> {
-                    int count = -1;
-                    try {
-                        String body = ConfigParser.httpGet(subUrl(num));
-                        count = ConfigParser.parseMany(body).size();
-                        android.util.Log.i("CPLite/Subs", subCode(num) + " ok len=" + body.length() + " cfgs=" + count);
-                    } catch (Throwable e) {
-                        android.util.Log.w("CPLite/Subs", subCode(num) + " " + e);
-                    }
-                    synchronized (out) {
-                        try {
-                            out.put(subCode(num), count);
-                        } catch (Exception ignored) {
-                        }
-                    }
-                }));
-            }
-            pool.shutdown();
-            try {
-                pool.awaitTermination(180, java.util.concurrent.TimeUnit.SECONDS);
-            } catch (InterruptedException ignored) {
-            }
-            final JSONObject res = out;
-            getSharedPreferences(PREFS, MODE_PRIVATE).edit()
-                    .putString("subs_cache", res.toString()).apply();
-            runOnUiThread(() -> {
-                subsLoading = false;
-                btnSubs.setAlpha(1f);
-                btnSubsAll.setAlpha(1f);
-                renderSubs(res);
-                subsStatus.setText("готово: " + res.length() + " проверено");
-            });
-        }, "subs-check").start();
-    }
-
-    private void renderSubsCache() {
-        renderSubs(subsCache());
-    }
-
-    private void renderSubs(JSONObject cache) {
-        if (subListContainer == null) return;
-        subListContainer.removeAllViews();
-        if (cache.length() == 0) {
-            TextView hint = new TextView(this);
-            hint.setText("нажми «ОБНОВИТЬ», чтобы подтянуть списки");
-            hint.setTextColor(Color.parseColor("#FF6A7278"));
-            hint.setTextSize(11);
-            hint.setTypeface(Typeface.MONOSPACE);
-            hint.setPadding(0, dp(6), 0, dp(6));
-            subListContainer.addView(hint);
-            return;
-        }
-        List<String> codes = new ArrayList<>();
-        for (java.util.Iterator<String> it = cache.keys(); it.hasNext(); ) codes.add(it.next());
-        codes.sort(String::compareTo);
-        for (final String code : codes) {
-            int count = cache.optInt(code, -1);
-            LinearLayout row = new LinearLayout(this);
-            row.setOrientation(LinearLayout.HORIZONTAL);
-            row.setLayoutParams(new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-            row.setPadding(dp(10), dp(9), dp(10), dp(9));
-            row.setBackgroundResource(R.drawable.mode_tile_bg);
-            row.setClickable(true);
-            row.setFocusable(true);
-
-            TextView name = new TextView(this);
-            name.setLayoutParams(new LinearLayout.LayoutParams(0,
-                    ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-            name.setText(code);
-            name.setTextColor(Color.parseColor("#FFE8F4F6"));
-            name.setTextSize(13);
-            name.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
-            row.addView(name);
-
-            TextView cnt = new TextView(this);
-            cnt.setText(count < 0 ? "нет ответа" : (count == 0 ? "пусто" : count + " конфигов"));
-            cnt.setTextColor(Color.parseColor(count < 0 ? "#FFB09090" : "#FF9EB8BE"));
-            cnt.setTextSize(11);
-            cnt.setTypeface(Typeface.MONOSPACE);
-            row.addView(cnt);
-
-            if (count > 0) {
-                row.setOnClickListener(v -> importSub(code));
-            }
-            subListContainer.addView(row);
-        }
-    }
-
-    private void importSub(final String code) {
-        toast("загрузка " + code + "...");
+        if (subsStatus != null) subsStatus.setText("подписки: проверка " + urls.size() + "...");
+        if (btnSubs != null) btnSubs.setAlpha(0.5f);
         new Thread(() -> {
             int added = 0;
-            String err = null;
-            try {
-                String body = ConfigParser.httpGet(SUBS_BASE + code.substring("CP-".length()));
-                added = appendConfigs(ConfigParser.parseMany(body));
-            } catch (Throwable t) {
-                err = String.valueOf(t.getMessage());
-            }
-            final int n = added;
-            final String e = err;
-            runOnUiThread(() -> {
-                if (e != null) toast(code + ": " + e);
-                else toast(code + ": +" + n + " конфигов");
-                refreshStatus();
-            });
-        }, "sub-import").start();
-    }
-
-    private void importAllSubs() {
-        JSONObject cache = subsCache();
-        if (cache.length() == 0) {
-            toast("сначала нажми «ОБНОВИТЬ»");
-            return;
-        }
-        toast("импорт всех живых подписок...");
-        new Thread(() -> {
-            int total = 0;
             int failed = 0;
-            List<String> codes = new ArrayList<>();
-            for (java.util.Iterator<String> it = cache.keys(); it.hasNext(); ) codes.add(it.next());
-            codes.sort(String::compareTo);
-            for (String code : codes) {
-                if (cache.optInt(code, -1) <= 0) continue;
+            for (String url : urls) {
                 try {
-                    String body = ConfigParser.httpGet(SUBS_BASE + code.substring("CP-".length()));
-                    total += appendConfigs(ConfigParser.parseMany(body));
+                    String body = ConfigParser.httpGet(url);
+                    List<ConfigItem> got = ConfigParser.parseMany(body);
+                    if (!got.isEmpty()) added += appendConfigs(got);
                 } catch (Throwable t) {
                     failed++;
+                    android.util.Log.w("CPLite/Subs", "fail " + url + ": " + t);
                 }
             }
-            final int n = total;
-            final int f = failed;
+            final int add = added;
+            final int fail = failed;
+            if (add > 0) Store.save(this, items);
+            getSharedPreferences(PREFS, MODE_PRIVATE).edit()
+                    .putLong("subs_last_refresh", System.currentTimeMillis()).apply();
             runOnUiThread(() -> {
-                toast("импортировано: " + n + " конфигов" + (f > 0 ? " (ошибок: " + f + ")" : ""));
-                refreshStatus();
+                subsLoading = false;
+                if (btnSubs != null) btnSubs.setAlpha(1f);
+                updateSubsStatus(urls.size());
+                if (add > 0) {
+                    rebuildExtraServers();
+                    toast("подписки: +" + add + " конфигов");
+                    refreshStatus();
+                } else if (manual) {
+                    toast(fail > 0 ? "подписки: ошибок " + fail : "подписки: новых конфигов нет");
+                }
             });
-        }, "subs-import-all").start();
+        }, "subs-auto").start();
     }
 
     /** добавляет конфиги без дублей, возвращает сколько реально добавилось */
@@ -2038,8 +2037,7 @@ public class MainActivity extends Activity {
             added++;
         }
         if (added > 0) {
-            Store.save(this, items);
-            runOnUiThread(() -> rebuildExtraServers());
+            countryCache.clear();
         }
         return added;
     }

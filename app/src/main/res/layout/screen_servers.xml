@@ -343,7 +343,7 @@
                     android:layout_weight="1"
                     android:fontFamily="monospace"
                     android:letterSpacing="0.1"
-                    android:text="ПОДПИСКИ CP-001…CP-044"
+                    android:text="ПОДПИСКИ"
                     android:textColor="#ff8aa0b0"
                     android:textSize="11sp"
                     android:textStyle="bold" />
@@ -363,23 +363,6 @@
                     android:text="ОБНОВИТЬ"
                     android:textColor="#ff8ac8a8"
                     android:textSize="10sp" />
-
-                <TextView
-                    android:id="@+id/btn_subs_all"
-                    android:layout_width="wrap_content"
-                    android:layout_height="wrap_content"
-                    android:layout_marginStart="6dp"
-                    android:background="@drawable/hacker_button_bg"
-                    android:clickable="true"
-                    android:focusable="true"
-                    android:fontFamily="monospace"
-                    android:paddingStart="10dp"
-                    android:paddingTop="6dp"
-                    android:paddingEnd="10dp"
-                    android:paddingBottom="6dp"
-                    android:text="ВСЕ"
-                    android:textColor="#ff8ac8a8"
-                    android:textSize="10sp" />
             </LinearLayout>
 
             <TextView
@@ -388,16 +371,9 @@
                 android:layout_height="wrap_content"
                 android:layout_marginTop="4dp"
                 android:fontFamily="monospace"
-                android:text="списки ещё не проверялись"
+                android:text="обновляются автоматически"
                 android:textColor="#ff6a7278"
                 android:textSize="10sp" />
-
-            <LinearLayout
-                android:id="@+id/sub_list_container"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:orientation="vertical"
-                android:paddingTop="4dp" />
 
             <View
                 android:layout_width="match_parent"
