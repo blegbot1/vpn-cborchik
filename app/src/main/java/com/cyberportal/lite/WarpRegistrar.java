@@ -234,6 +234,9 @@ public final class WarpRegistrar {
             }
         }
         if (r.endpointHost.isEmpty()) r.endpointHost = DEFAULT_ENDPOINT_HOST;
+        if (r.privateKey.isEmpty() || r.address.isEmpty()) {
+            throw new IllegalStateException("cloudflare вернул пустой конфиг");
+        }
         return r;
     }
 
