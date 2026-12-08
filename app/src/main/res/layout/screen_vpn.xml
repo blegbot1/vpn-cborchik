@@ -8,6 +8,10 @@
     android:paddingTop="4dp"
     android:paddingEnd="12dp">
 
+    <FrameLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content">
+
     <LinearLayout
         android:id="@+id/vpn_card"
         android:layout_width="match_parent"
@@ -44,7 +48,7 @@
                     android:textColor="#ff6a7278"
                     android:textSize="10sp" />
 
-                <TextView
+                <com.cybportal.bs.GlitchTextView
                     android:id="@+id/brand_title"
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
@@ -312,4 +316,10 @@
                 android:textStyle="bold" />
         </LinearLayout>
     </LinearLayout>
+
+        <com.cybportal.bs.NeonEdgeView
+            android:id="@+id/neon_edge"
+            android:layout_width="match_parent"
+            android:layout_height="match_parent" />
+    </FrameLayout>
 </LinearLayout>

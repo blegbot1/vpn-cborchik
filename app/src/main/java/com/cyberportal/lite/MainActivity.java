@@ -33,6 +33,7 @@ import android.widget.ListView;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import com.cybportal.bs.NeonEdgeView;
 import com.cybportal.bs.OrbitRingView;
 
 import org.json.JSONArray;
@@ -97,6 +98,7 @@ public class MainActivity extends Activity {
     private ImageView middleCircle;
     private ImageView powerIcon;
     private OrbitRingView orbitRing;
+    private NeonEdgeView neonEdge;
     private TextView brandTitle;
 
     /* анимации */
@@ -210,6 +212,7 @@ public class MainActivity extends Activity {
         middleCircle = findViewById(R.id.middle_circle_background);
         powerIcon = findViewById(R.id.power_icon);
         orbitRing = findViewById(R.id.orbit_ring);
+        neonEdge = findViewById(R.id.neon_edge);
         brandTitle = findViewById(R.id.brand_title);
 
         modeAutomatic = findViewById(R.id.mode_automatic);
@@ -1105,6 +1108,7 @@ public class MainActivity extends Activity {
         }
         nodeText.setText(lastNode.isEmpty() ? selectionTitle() : "сервер: " + lastNode);
         if (orbitRing != null) orbitRing.setActive(on || busy);
+        if (neonEdge != null) neonEdge.setActive(on || busy);
         setAmbient(on || busy);
     }
 
@@ -1456,6 +1460,7 @@ public class MainActivity extends Activity {
         if (statusPulse != null) statusPulse.cancel();
         if (brandGlow != null) brandGlow.cancel();
         if (orbitRing != null) orbitRing.setActive(false);
+        if (neonEdge != null) neonEdge.setActive(false);
         ambientRunning = false;
         resetAmbientViews();
         super.onPause();
