@@ -60,6 +60,7 @@ public class EngineVpnService extends VpnService {
     private volatile boolean engineStarted;
     private volatile boolean hevStarted;
     private volatile boolean stopRequested;
+    private volatile boolean destroyed;
     /** номер сессии: старый worker/статистика не имеют права трогать новый туннель */
     private static volatile int runGen;
 
@@ -122,6 +123,7 @@ public class EngineVpnService extends VpnService {
                 }
             }
             stopAll(true);
+            if (destroyed) return;
             stopRequested = false;
             statsStop = false;
             runEngine(gen, selection, transport);
@@ -136,7 +138,7 @@ public class EngineVpnService extends VpnService {
 
     private void runEngine(int gen, String selection, String transport) {
         try {
-            if (cancelled(gen)) return;
+            if (cancelled(gen) || destroyed) return;
             Builder b = new Builder();
             b.setSession("vpn-cborchik");
             b.setBlocking(false);
@@ -408,6 +410,7 @@ public class EngineVpnService extends VpnService {
 
     @Override
     public void onDestroy() {
+        destroyed = true;
         stopAll();
         super.onDestroy();
     }

@@ -155,7 +155,7 @@ public class MainActivity extends Activity {
     private final Map<String, TextView> extraPingViews = new LinkedHashMap<>();
     private final Map<String, LinearLayout> extraRows = new LinkedHashMap<>();
     private final Map<String, String> countryCache = new HashMap<>();
-    private static final int EXTRA_PAGE = 200;
+    private static final int EXTRA_PAGE = 80;
     private int extraVisible = EXTRA_PAGE;
 
     private String selection = "auto";
