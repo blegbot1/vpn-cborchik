@@ -15,110 +15,47 @@
         android:layout_height="wrap_content"
         android:fontFamily="monospace"
         android:letterSpacing="0.16"
-        android:text="КОНФИГИ // ПОДПИСКА"
+        android:text="НАСТРОЙКИ // СИСТЕМА"
         android:textColor="#ff8aa0b0"
         android:textSize="14sp"
         android:textStyle="bold" />
 
-    <EditText
-        android:id="@+id/input"
+    <TextView
         android:layout_width="match_parent"
-        android:layout_height="88dp"
-        android:layout_marginTop="8dp"
-        android:background="@drawable/settings_input_bg"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="4dp"
         android:fontFamily="monospace"
-        android:gravity="top|start"
-        android:hint="вставь vless:// vmess:// trojan:// ss:// или [Interface] ..."
-        android:inputType="textMultiLine"
-        android:padding="8dp"
-        android:textColor="#ffc8d0d4"
-        android:textColorHint="#ff5a6470"
+        android:text="диагностика ядра · ручные серверы теперь во вкладке «СЕРВЕРЫ»"
+        android:textColor="#ff6a7278"
+        android:textSize="10sp" />
+
+    <TextView
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="10dp"
+        android:background="@drawable/metric_box"
+        android:fontFamily="monospace"
+        android:padding="10dp"
+        android:text="CORE  BS-ENGINE + AMNEZIAWG\nTUN   TUN → SOCKS / WARP\nUI    vpn-cborchik  //  v1.0"
+        android:textColor="#ff8aaa98"
         android:textSize="11sp" />
-
-    <LinearLayout
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:layout_marginTop="8dp"
-        android:orientation="horizontal">
-
-        <Button
-            android:id="@+id/btn_paste"
-            android:layout_width="0dp"
-            android:layout_height="48dp"
-            android:layout_marginEnd="6dp"
-            android:layout_weight="1"
-            android:background="@drawable/hacker_button_bg"
-            android:fontFamily="monospace"
-            android:text="ВСТАВИТЬ"
-            android:textColor="#ff8aa0b0"
-            android:textSize="11sp" />
-
-        <Button
-            android:id="@+id/btn_add"
-            android:layout_width="0dp"
-            android:layout_height="48dp"
-            android:layout_marginEnd="6dp"
-            android:layout_weight="1"
-            android:background="@drawable/hacker_button_bg"
-            android:fontFamily="monospace"
-            android:text="ДОБАВИТЬ"
-            android:textColor="#ff8aa0b0"
-            android:textSize="11sp" />
-
-        <Button
-            android:id="@+id/btn_sub"
-            android:layout_width="0dp"
-            android:layout_height="48dp"
-            android:layout_weight="1"
-            android:background="@drawable/hacker_button_bg"
-            android:fontFamily="monospace"
-            android:text="ПОДПИСКА"
-            android:textColor="#ff8aa0b0"
-            android:textSize="11sp" />
-    </LinearLayout>
-
-    <ListView
-        android:id="@+id/list"
-        android:layout_width="match_parent"
-        android:layout_height="0dp"
-        android:layout_marginTop="8dp"
-        android:layout_weight="1"
-        android:background="@drawable/panel_right"
-        android:divider="#ff22282c"
-        android:dividerHeight="1dp"
-        android:padding="4dp" />
-
-    <LinearLayout
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:layout_marginTop="8dp"
-        android:orientation="horizontal">
-
-        <Button
-            android:id="@+id/btn_delete"
-            android:layout_width="match_parent"
-            android:layout_height="48dp"
-            android:background="@drawable/hacker_button_bg"
-            android:fontFamily="monospace"
-            android:text="УДАЛИТЬ ВЫБРАННЫЙ"
-            android:textColor="#ffb09090"
-            android:textSize="11sp" />
-    </LinearLayout>
 
     <com.cybportal.bs.HackerTelemetryView
         android:id="@+id/hacker_telemetry"
         android:layout_width="match_parent"
-        android:layout_height="82dp"
-        android:layout_marginTop="8dp" />
+        android:layout_height="96dp"
+        android:layout_marginTop="10dp" />
 
     <TextView
         android:id="@+id/log"
         android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:layout_marginTop="6dp"
+        android:layout_height="0dp"
+        android:layout_marginTop="10dp"
+        android:layout_weight="1"
+        android:background="@drawable/panel_right"
         android:fontFamily="monospace"
-        android:maxLines="3"
-        android:ellipsize="start"
+        android:gravity="bottom"
+        android:padding="8dp"
         android:text=""
         android:textColor="#ff8aaa98"
         android:textSize="10sp" />
@@ -126,7 +63,7 @@
     <TextView
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:layout_marginTop="6dp"
+        android:layout_marginTop="8dp"
         android:fontFamily="monospace"
         android:gravity="center"
         android:letterSpacing="0.08"

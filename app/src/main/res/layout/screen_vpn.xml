@@ -39,15 +39,6 @@
                 android:layout_weight="1"
                 android:orientation="vertical">
 
-                <TextView
-                    android:layout_width="wrap_content"
-                    android:layout_height="wrap_content"
-                    android:fontFamily="monospace"
-                    android:letterSpacing="0.16"
-                    android:text="SECURE LINK // ONLINE"
-                    android:textColor="#ff6a7278"
-                    android:textSize="10sp" />
-
                 <com.cybportal.bs.GlitchTextView
                     android:id="@+id/brand_title"
                     android:layout_width="wrap_content"
@@ -98,25 +89,25 @@
 
             <FrameLayout
                 android:id="@+id/power_button_container"
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
+                android:layout_width="148dp"
+                android:layout_height="148dp"
                 android:layout_marginEnd="10dp"
                 android:clipChildren="false"
                 android:clipToPadding="false">
 
                 <FrameLayout
                     android:id="@+id/power_button_inner_container"
-                    android:layout_width="wrap_content"
-                    android:layout_height="wrap_content"
+                    android:layout_width="match_parent"
+                    android:layout_height="match_parent"
                     android:layout_gravity="center"
                     android:clipChildren="false"
-                    android:clipToPadding="false"
-                    android:padding="2dp">
+                    android:clipToPadding="false">
 
                     <ImageView
                         android:id="@+id/outer_circle_background"
                         android:layout_width="120dp"
                         android:layout_height="120dp"
+                        android:layout_gravity="center"
                         android:contentDescription="@null"
                         android:scaleType="fitXY"
                         android:src="@drawable/outer_circle_background_disconnected" />
@@ -151,6 +142,7 @@
                         android:id="@+id/vpn_toggle"
                         android:layout_width="120dp"
                         android:layout_height="120dp"
+                        android:layout_gravity="center"
                         android:background="@drawable/focus_cyber"
                         android:clickable="true"
                         android:focusable="true"
@@ -174,22 +166,12 @@
                 android:padding="10dp">
 
                 <TextView
-                    android:id="@+id/action_panel_label"
-                    android:layout_width="wrap_content"
-                    android:layout_height="wrap_content"
-                    android:fontFamily="monospace"
-                    android:letterSpacing="0.2"
-                    android:text="СТАРТ"
-                    android:textColor="#ff6a7278"
-                    android:textSize="9sp" />
-
-                <TextView
                     android:id="@+id/connection_instruction"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
-                    android:layout_marginTop="4dp"
                     android:ellipsize="end"
                     android:fontFamily="monospace"
+                    android:gravity="center_vertical"
                     android:maxLines="3"
                     android:text="нажми на кнопку, чтобы подключиться"
                     android:textColor="#ffc8d0d4"

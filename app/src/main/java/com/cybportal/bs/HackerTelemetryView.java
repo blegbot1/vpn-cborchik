@@ -69,7 +69,7 @@ public class HackerTelemetryView extends View implements Runnable {
 
     private String randomHex() {
         StringBuilder sb = new StringBuilder();
-        for (int i = 0; i < 22; i++) {
+        for (int i = 0; i < 12; i++) {
             int v = rnd.nextInt(16);
             sb.append("0123456789ABCDEF".charAt(v));
             if (i % 3 == 2) sb.append(' ');
@@ -181,14 +181,14 @@ public class HackerTelemetryView extends View implements Runnable {
         text.setColor(0xFF6A8F88);
         canvas.drawText("UPTIME " + up + "   ENTROPY 0.998", tx, ty + ts * 4.35f, text);
 
-        // эквалайзер
+        // эквалайзер — ниже строки UPTIME, чтобы полоски её не перекрывали
         float eqX = tx;
-        float eqBase = h - pad - 11f * density;
+        float eqBase = h - pad - 1f * density;
         float barW = 3.2f * density;
         float gap = 2.4f * density;
         for (int i = 0; i < 12; i++) {
             float amp = 0.35f + 0.65f * (0.5f + 0.5f * (float) Math.sin(t * (2.4f + i * 0.34f) + i));
-            float bh = (2f + 10f * amp) * density;
+            float bh = (1.5f + 7f * amp) * density;
             int a = 90 + (int) (140 * amp);
             bg.setColor(0xFF4BFFD8);
             bg.setAlpha(a);

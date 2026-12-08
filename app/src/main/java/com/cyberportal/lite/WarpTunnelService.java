@@ -35,7 +35,11 @@ public class WarpTunnelService extends VpnService {
     /** сериализует все нативные вызовы awg (turnOn/getConfig/turnOff) — иначе use-after-free. */
     private final Object nativeLock = new Object();
     private volatile boolean monitorStop;
+    /** номер запуска: старый worker обязан умереть, даже если monitorStop сброшен. */
+    private volatile long runGen;
     private volatile long lastPing = -1;
+    /** локальный WARP-релей (подставляет reserved из client_id), если нужен. */
+    private volatile WarpRelay relay;
 
     public static boolean isRunning() {
         return running;
@@ -75,6 +79,7 @@ public class WarpTunnelService extends VpnService {
             stopTunnel();
         }
         monitorStop = false;
+        final long gen = ++runGen;
 
         startForeground(NOTIF_ID, notification("подключение..."));
 
@@ -87,12 +92,12 @@ public class WarpTunnelService extends VpnService {
                 stopSelf();
                 return START_NOT_STICKY;
             }
-            worker = new Thread(() -> runTunnel(def), "awg-tunnel");
+            worker = new Thread(() -> runTunnel(def, gen), "awg-tunnel");
             worker.start();
             return START_NOT_STICKY;
         }
 
-        worker = new Thread(() -> runTunnel(raw), "awg-tunnel");
+        worker = new Thread(() -> runTunnel(raw, gen), "awg-tunnel");
         worker.start();
         return START_NOT_STICKY;
     }
@@ -109,19 +114,36 @@ public class WarpTunnelService extends VpnService {
         }
     }
 
-    private void runTunnel(String raw) {
+    private void runTunnel(String raw, long gen) {
         try {
             WarpConfig cfg = WarpConfig.parse(raw);
             Log.i(TAG, "awg version " + GoBackend.awgVersion());
 
             String base = resolveEndpoint(cfg.raw);
+            byte[] reserved = reservedBytes(cfg.raw);
+            boolean useRelay = reserved != null && !isZeroReserved(reserved);
+            String realHost = endpointHost(base);
             String[] ports = candidatePorts(base);
             int good = -1;
             String lastErr = "нет ответа от сервера (handshake)";
 
             for (String port : ports) {
-                if (monitorStop) throw new IllegalStateException("остановлено");
-                String ini = withPort(base, port);
+                if (gen != runGen || monitorStop) throw new IllegalStateException("остановлено");
+
+                WarpRelay r = null;
+                String ini;
+                if (useRelay) {
+                    try {
+                        r = WarpRelay.start(this, realHost, parseIntSafe(port, 2408), reserved);
+                        ini = withPort(base, String.valueOf(r.port()));
+                    } catch (Throwable e) {
+                        Log.w(TAG, "relay start failed: " + e);
+                        ini = withPort(base, port);
+                    }
+                } else {
+                    ini = withPort(base, port);
+                }
+                ini = stripReserved(ini);
                 broadcast("статус: подключение (порт " + port + ")...");
 
                 Builder b = new Builder();
@@ -159,34 +181,47 @@ public class WarpTunnelService extends VpnService {
 
                 int h;
                 synchronized (nativeLock) {
-                    if (monitorStop) throw new IllegalStateException("остановлено");
+                    if (gen != runGen || monitorStop) throw new IllegalStateException("остановлено");
                     h = GoBackend.awgTurnOn("warp", fd, ini, getDataDir().getAbsolutePath());
                 }
                 try { t.close(); } catch (Throwable ignored) { }
                 if (h < 0) {
                     try { ParcelFileDescriptor.adoptFd(fd).close(); } catch (Throwable ignored) { }
+                    if (r != null) r.close();
                     lastErr = "awgTurnOn код " + h;
                     continue;
                 }
                 try { protect(GoBackend.awgGetSocketV4(h)); } catch (Throwable e) { Log.w(TAG, "protect v4: " + e); }
                 try { protect(GoBackend.awgGetSocketV6(h)); } catch (Throwable e) { Log.w(TAG, "protect v6: " + e); }
-                Log.i(TAG, "endpoint port " + port + " handle " + h);
+                Log.i(TAG, "endpoint port " + port + " handle " + h
+                        + (r != null ? " via relay " + r.port() : ""));
 
-                if (waitHandshake(h, 6000)) {
+                boolean ok = waitHandshake(h, 4500, gen);
+                if (ok && gen == runGen && !monitorStop) {
                     good = h;
+                    relay = r;
                     Log.i(TAG, "handshake ok on port " + port);
                     break;
                 }
                 Log.w(TAG, "no handshake on port " + port + ", next");
                 synchronized (nativeLock) {
-                    // если stopTunnel уже выключил туннель — второй turnOff = SIGSEGV
-                    if (!monitorStop) {
-                        try { GoBackend.awgTurnOff(h); } catch (Throwable ignored) { }
-                    }
+                    // handle ещё не публиковался, поэтому только этот поток мог владеть h
+                    try { GoBackend.awgTurnOff(h); } catch (Throwable ignored) { }
                 }
+                if (r != null) r.close();
+                if (gen != runGen || monitorStop) throw new IllegalStateException("остановлено");
             }
 
             if (good < 0) throw new IllegalStateException(lastErr);
+            if (gen != runGen || monitorStop) {
+                synchronized (nativeLock) {
+                    try { GoBackend.awgTurnOff(good); } catch (Throwable ignored) { }
+                }
+                WarpRelay rr = relay;
+                relay = null;
+                if (rr != null) rr.close();
+                return;
+            }
 
             handle = good;
             running = true;
@@ -195,6 +230,10 @@ public class WarpTunnelService extends VpnService {
             startMonitor(good);
         } catch (Throwable t) {
             Log.e(TAG, "start failed", t);
+            if (gen != runGen) {
+                // это старый worker: не трогаем новый туннель
+                return;
+            }
             broadcast("ошибка: " + t);
             stopTunnel();
             try { stopForeground(STOP_FOREGROUND_REMOVE); } catch (Throwable ignored) { }
@@ -203,11 +242,11 @@ public class WarpTunnelService extends VpnService {
     }
 
     /** ждём реальный handshake (last_handshake_time_sec > 0), до timeoutMs. */
-    private boolean waitHandshake(int h, long timeoutMs) {
+    private boolean waitHandshake(int h, long timeoutMs, long gen) {
         long end = System.currentTimeMillis() + timeoutMs;
-        while (System.currentTimeMillis() < end && !monitorStop) {
-            try { Thread.sleep(700); } catch (InterruptedException e) { return false; }
-            if (monitorStop) return false;
+        while (System.currentTimeMillis() < end && !monitorStop && gen == runGen) {
+            try { Thread.sleep(600); } catch (InterruptedException e) { return false; }
+            if (monitorStop || gen != runGen) return false;
             try {
                 String cfg;
                 synchronized (nativeLock) { cfg = GoBackend.awgGetConfig(h); }
@@ -231,8 +270,12 @@ public class WarpTunnelService extends VpnService {
     /** порты для перебора: текущий из конфига + стандартные WARP-порты. */
     private static String[] candidatePorts(String ini) {
         String cur = endpointPort(ini);
-        boolean cloudflare = ini.toLowerCase(java.util.Locale.ROOT).contains("cloudflareclient.com")
-                || ini.contains("162.159.192.");
+        String low = ini.toLowerCase(java.util.Locale.ROOT);
+        // WARP-эндпоинты Cloudflare: 162.159.x.x / 188.114.x.x + маска engage.*
+        boolean cloudflare = low.contains("cloudflareclient.com")
+                || ini.contains("162.159.")
+                || ini.contains("188.114.")
+                || low.contains("reserved");
         if (!cloudflare) return new String[]{cur.isEmpty() ? "51820" : cur};
         java.util.LinkedHashSet<String> set = new java.util.LinkedHashSet<>();
         if (!cur.isEmpty()) set.add(cur);
@@ -273,6 +316,76 @@ public class WarpTunnelService extends VpnService {
             break;
         }
         return String.join("\n", lines);
+    }
+
+    /** Endpoint без порта: "1.2.3.4:2408" -> "1.2.3.4", "[::1]:500" -> "::1". */
+    private static String endpointHost(String ini) {
+        for (String line : ini.split("\n")) {
+            String t = line.trim();
+            int eq = t.indexOf('=');
+            if (eq < 0) continue;
+            if (!t.substring(0, eq).trim().equalsIgnoreCase("endpoint")) continue;
+            String v = t.substring(eq + 1).trim();
+            if (v.startsWith("[")) {
+                int end = v.indexOf(']');
+                if (end > 0) return v.substring(1, end);
+            }
+            int colon = v.lastIndexOf(':');
+            return colon > 0 ? v.substring(0, colon) : v;
+        }
+        return "";
+    }
+
+    /** 3 байта WARP reserved из `Reserved = 1, 2, 3` или base64-строки. */
+    private static byte[] reservedBytes(String ini) {
+        for (String line : ini.replace("\r\n", "\n").split("\n")) {
+            String t = line.trim();
+            int eq = t.indexOf('=');
+            if (eq < 0) continue;
+            if (!t.substring(0, eq).trim().equalsIgnoreCase("reserved")) continue;
+            String v = t.substring(eq + 1).trim();
+            if (v.isEmpty()) return null;
+            if (v.contains(",")) {
+                String[] parts = v.split(",");
+                if (parts.length < 3) return null;
+                byte[] out = new byte[3];
+                for (int i = 0; i < 3; i++) {
+                    out[i] = (byte) parseIntSafe(parts[i].trim(), 0);
+                }
+                return out;
+            }
+            try {
+                byte[] dec = android.util.Base64.decode(v, android.util.Base64.DEFAULT);
+                if (dec.length >= 3) return new byte[]{dec[0], dec[1], dec[2]};
+            } catch (Throwable ignored) {
+            }
+            return null;
+        }
+        return null;
+    }
+
+    private static boolean isZeroReserved(byte[] r) {
+        return r[0] == 0 && r[1] == 0 && r[2] == 0;
+    }
+
+    /** Reserved обрабатывает релей — из INI для движка его убираем. */
+    private static String stripReserved(String ini) {
+        StringBuilder sb = new StringBuilder(ini.length());
+        for (String line : ini.replace("\r\n", "\n").split("\n", -1)) {
+            String t = line.trim();
+            int eq = t.indexOf('=');
+            if (eq > 0 && t.substring(0, eq).trim().equalsIgnoreCase("reserved")) continue;
+            sb.append(line).append('\n');
+        }
+        return sb.toString();
+    }
+
+    private static int parseIntSafe(String s, int fallback) {
+        try {
+            return Integer.parseInt(s.trim());
+        } catch (Throwable t) {
+            return fallback;
+        }
     }
 
     /**
@@ -352,7 +465,11 @@ public class WarpTunnelService extends VpnService {
 
     private void stopTunnel() {
         monitorStop = true;
+        runGen++;
         running = false;
+        WarpRelay r = relay;
+        relay = null;
+        if (r != null) r.close();
         int h = handle;
         handle = -1;
         synchronized (nativeLock) {

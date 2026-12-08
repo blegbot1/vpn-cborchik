@@ -20,17 +20,17 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
+import android.text.InputType;
 import android.text.TextUtils;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.animation.AccelerateDecelerateInterpolator;
 import android.view.animation.OvershootInterpolator;
-import android.widget.ArrayAdapter;
 import android.widget.EditText;
+import android.widget.HorizontalScrollView;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
-import android.widget.ListView;
 import android.widget.TextView;
 import android.widget.Toast;
 
@@ -43,15 +43,17 @@ import org.json.JSONObject;
 
 import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
-import java.net.HttpURLConnection;
-import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Random;
+import java.util.Set;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 public class MainActivity extends Activity {
 
@@ -68,7 +70,6 @@ public class MainActivity extends Activity {
     public static final String EXTRA_PEER = "peer";
 
     private static final String PREFS = "cyberportal_lite";
-    private static final String WARP_API = "http://201.58.186.122:3100/api/warp";
     private static final String SUBS_BASE = "https://warp-gen.cyb-portal.org/CP-";
     private static final int SUBS_MAX = 44;
     private static final int REQ_WARP_FILE = 91;
@@ -86,12 +87,15 @@ public class MainActivity extends Activity {
     private static final int TAB_WARP = 2;
     private static final int TAB_SETTINGS = 3;
 
-    /* settings / configs */
+    /* servers / configs */
     private EditText input;
-    private ListView list;
     private TextView log;
+    private LinearLayout extraServerContainer;
+    private TextView extraPingStatus;
+    private TextView btnPingExtra;
     private final List<ConfigItem> items = new ArrayList<>();
-    private ArrayAdapter<ConfigItem> adapter;
+    private final Map<String, Long> extraPings = new LinkedHashMap<>();
+    private boolean pinging = false;
     private int selected = 0;
 
     /* nav */
@@ -103,7 +107,6 @@ public class MainActivity extends Activity {
     private LinearLayout vpnCard;
     private TextView statusText;
     private TextView connectionInstruction;
-    private TextView actionPanelLabel;
     private TextView trafficStatsText;
     private TextView nodeText;
     private ImageView outerCircle;
@@ -131,7 +134,9 @@ public class MainActivity extends Activity {
 
     /* warp screen */
     private ButtonLike btnGenWarp;
+    private ButtonLike btnWarpParams;
     private TextView warpStatus;
+    private TextView warpParamsSummary;
     private TextView warpConfigPreview;
     private ButtonLike btnConnectWarp;
     private ButtonLike btnWarpImport;
@@ -251,13 +256,14 @@ public class MainActivity extends Activity {
         }
 
         input = findViewById(R.id.input);
-        list = findViewById(R.id.list);
         log = findViewById(R.id.log);
+        extraServerContainer = findViewById(R.id.extra_server_container);
+        extraPingStatus = findViewById(R.id.extra_ping_status);
+        btnPingExtra = findViewById(R.id.btn_ping_extra);
 
         vpnCard = findViewById(R.id.vpn_card);
         statusText = findViewById(R.id.status_text);
         connectionInstruction = findViewById(R.id.connection_instruction);
-        actionPanelLabel = findViewById(R.id.action_panel_label);
         trafficStatsText = findViewById(R.id.traffic_stats_text);
         nodeText = findViewById(R.id.node_text);
         outerCircle = findViewById(R.id.outer_circle_background);
@@ -286,7 +292,9 @@ public class MainActivity extends Activity {
         exitNodePing = findViewById(R.id.exit_node_ping);
 
         btnGenWarp = new ButtonLike((TextView) findViewById(R.id.btn_gen_warp));
+        btnWarpParams = new ButtonLike((TextView) findViewById(R.id.btn_warp_params));
         warpStatus = findViewById(R.id.warp_status);
+        warpParamsSummary = findViewById(R.id.warp_params_summary);
         warpConfigPreview = findViewById(R.id.warp_config_preview);
         btnConnectWarp = new ButtonLike((TextView) findViewById(R.id.btn_connect_warp));
         btnWarpImport = new ButtonLike((TextView) findViewById(R.id.btn_warp_import));
@@ -314,13 +322,6 @@ public class MainActivity extends Activity {
         selection = getSharedPreferences(PREFS, MODE_PRIVATE).getString("server_selection", "auto");
         generatedWarpRaw = getSharedPreferences(PREFS, MODE_PRIVATE).getString("warp_raw", null);
 
-        adapter = new ArrayAdapter<>(this, R.layout.row, items);
-        list.setAdapter(adapter);
-        list.setOnItemClickListener((p, v, pos, id) -> {
-            selected = pos;
-            refreshStatus();
-        });
-
         findViewById(R.id.btn_paste).setOnClickListener(v -> {
             ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
             if (cm != null && cm.hasPrimaryClip()) {
@@ -335,6 +336,7 @@ public class MainActivity extends Activity {
         findViewById(R.id.btn_add).setOnClickListener(v -> addFromInput());
         findViewById(R.id.btn_sub).setOnClickListener(v -> subscriptionDialog());
         findViewById(R.id.btn_delete).setOnClickListener(v -> deleteSelected());
+        if (btnPingExtra != null) btnPingExtra.setOnClickListener(v -> pingExtraServers());
 
         findViewById(R.id.vpn_toggle).setOnClickListener(v -> {
             bouncePower();
@@ -354,7 +356,7 @@ public class MainActivity extends Activity {
 
         items.addAll(Store.load(this));
         if (items.isEmpty()) preloadDefaultWarp();
-        adapter.notifyDataSetChanged();
+        rebuildExtraServers();
         rebuildWarpList();
         renderSubsCache();
         showTab(TAB_VPN);
@@ -377,25 +379,24 @@ public class MainActivity extends Activity {
         playBootAnimation();
     }
 
-    /** Заставка запуска: boot-оверлей гаснет, интерфейс мягко проявляется. */
+    /** Заставка запуска: чёрный оверлей плавно гаснет, интерфейс остаётся под ним. */
     private void playBootAnimation() {
         final View boot = findViewById(R.id.boot_overlay);
         final View root = findViewById(R.id.app_root);
         if (root != null) {
-            root.setAlpha(0f);
-            root.setScaleX(0.985f);
-            root.setScaleY(0.985f);
+            root.setAlpha(1f);
+            root.setScaleX(1f);
+            root.setScaleY(1f);
         }
-        if (boot != null) {
-            boot.postDelayed(() -> boot.animate().alpha(0f).setDuration(460)
-                    .setInterpolator(new AccelerateDecelerateInterpolator())
-                    .withEndAction(() -> boot.setVisibility(View.GONE)).start(), 1780L);
-        }
-        if (root != null) {
-            root.animate().alpha(1f).scaleX(1f).scaleY(1f)
-                    .setStartDelay(1000L).setDuration(620L)
-                    .setInterpolator(new AccelerateDecelerateInterpolator()).start();
-        }
+        if (boot == null) return;
+        boot.setAlpha(1f);
+        boot.setVisibility(View.VISIBLE);
+        boot.animate().alpha(0f)
+                .setStartDelay(1500L)
+                .setDuration(700L)
+                .setInterpolator(new AccelerateDecelerateInterpolator())
+                .withEndAction(() -> boot.setVisibility(View.GONE))
+                .start();
     }
 
     /* ---------------- навигация ---------------- */
@@ -700,11 +701,314 @@ public class MainActivity extends Activity {
         return n + " " + word;
     }
 
+    /* ---------------- ручные серверы ---------------- */
+
+    private static final Pattern NAME_CODE =
+            Pattern.compile("(?<![A-Z])([A-Z]{2})(?![A-Z])");
+    private static Set<String> isoCache;
+
+    private static boolean isIsoCountry(String code) {
+        if (code == null || code.length() != 2) return false;
+        if (isoCache == null) {
+            isoCache = new HashSet<>();
+            for (String c : Locale.getISOCountries()) isoCache.add(c);
+        }
+        return isoCache.contains(code);
+    }
+
+    /** Строки «дополнительных серверов»: флаг/страна, хост, пинг. */
+    private void rebuildExtraServers() {
+        if (extraServerContainer == null) return;
+        extraServerContainer.removeAllViews();
+        if (items.isEmpty()) {
+            if (extraPingStatus != null) extraPingStatus.setText("серверов нет — добавь ссылку");
+            return;
+        }
+        if (selected < 0) selected = 0;
+        if (selected >= items.size()) selected = items.size() - 1;
+
+        for (int i = 0; i < items.size(); i++) {
+            final int index = i;
+            final ConfigItem item = items.get(i);
+            final String code = detectCountry(item);
+            final String[] hp = hostPort(item);
+            Long ping = extraPings.get(item.raw);
+
+            LinearLayout row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            row.setLayoutParams(new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+            row.setPadding(dp(10), dp(9), dp(10), dp(9));
+            row.setBackgroundResource(R.drawable.mode_tile_bg);
+            row.setSelected(i == selected);
+            row.setClickable(true);
+            row.setFocusable(true);
+
+            TextView flag = new TextView(this);
+            LinearLayout.LayoutParams fp = new LinearLayout.LayoutParams(dp(34), dp(34));
+            fp.setMarginEnd(dp(10));
+            flag.setLayoutParams(fp);
+            flag.setText(code == null ? "\uD83C\uDF10" : countryFlag(code));
+            flag.setTextSize(22);
+            flag.setGravity(Gravity.CENTER);
+            row.addView(flag);
+
+            LinearLayout col = new LinearLayout(this);
+            col.setOrientation(LinearLayout.VERTICAL);
+            col.setLayoutParams(new LinearLayout.LayoutParams(0,
+                    ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+            TextView title = new TextView(this);
+            String where = code == null ? "Сервер" : countryName(code, new Locale("ru"));
+            title.setText(where + "   ·   " + itemProtocol(item));
+            title.setTextColor(Color.parseColor("#FFE8F4F6"));
+            title.setTextSize(13);
+            title.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+            title.setMaxLines(1);
+            title.setEllipsize(TextUtils.TruncateAt.END);
+            col.addView(title);
+
+            TextView sub = new TextView(this);
+            String host = hp[0].isEmpty() ? item.name : hp[0];
+            String port = hp[1];
+            String tail = host + (port.isEmpty() ? "" : ":" + port);
+            if (!item.name.isEmpty() && !item.name.equalsIgnoreCase(host)
+                    && !item.name.equalsIgnoreCase(tail)) {
+                tail += "   —   " + item.name;
+            }
+            sub.setText(tail);
+            sub.setTextColor(Color.parseColor("#FF7A9098"));
+            sub.setTextSize(10);
+            sub.setTypeface(Typeface.MONOSPACE);
+            sub.setMaxLines(1);
+            sub.setEllipsize(TextUtils.TruncateAt.END);
+            col.addView(sub);
+
+            row.addView(col);
+
+            TextView pingView = new TextView(this);
+            pingView.setLayoutParams(new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+            pingView.setGravity(Gravity.CENTER_VERTICAL);
+            pingView.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+            pingView.setTextSize(12);
+            if (ping == null) {
+                pingView.setText("—");
+                pingView.setTextColor(Color.parseColor("#FF5A6470"));
+            } else if (ping < 0) {
+                pingView.setText("нет");
+                pingView.setTextColor(Color.parseColor("#FFB09090"));
+            } else {
+                pingView.setText(ping + " мс");
+                pingView.setTextColor(Color.parseColor(ping < 120 ? "#FF4BFFD8"
+                        : (ping < 260 ? "#FFF3C969" : "#FFE09080")));
+            }
+            row.addView(pingView);
+
+            row.setOnClickListener(v -> {
+                selected = index;
+                rebuildExtraServers();
+                refreshStatus();
+            });
+            extraServerContainer.addView(row);
+
+            View divider = new View(this);
+            LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, dp(1));
+            dlp.setMarginStart(dp(44));
+            dlp.setMarginEnd(dp(10));
+            divider.setLayoutParams(dlp);
+            divider.setBackgroundColor(Color.parseColor("#1A2226"));
+            extraServerContainer.addView(divider);
+        }
+        if (extraPingStatus != null) {
+            extraPingStatus.setText("серверов: " + items.size()
+                    + " · тап — выбрать, «ПИНГ» — проверить задержку");
+        }
+    }
+
+    private void pingExtraServers() {
+        if (pinging) {
+            toast("пинг уже проверяется");
+            return;
+        }
+        if (items.isEmpty()) {
+            toast("нет серверов");
+            return;
+        }
+        pinging = true;
+        if (btnPingExtra != null) btnPingExtra.setAlpha(0.5f);
+        if (extraPingStatus != null) extraPingStatus.setText("проверка пинга...");
+        final List<ConfigItem> snapshot = new ArrayList<>(items);
+        new Thread(() -> {
+            final Map<String, Long> done = new LinkedHashMap<>();
+            java.util.concurrent.ExecutorService pool =
+                    java.util.concurrent.Executors.newFixedThreadPool(8);
+            for (final ConfigItem item : snapshot) {
+                pool.submit(() -> {
+                    String[] hp = hostPort(item);
+                    long ms = -1;
+                    if (!hp[0].isEmpty()) {
+                        int port = 443;
+                        try {
+                            if (!hp[1].isEmpty()) port = Integer.parseInt(hp[1]);
+                        } catch (Exception ignored) {
+                        }
+                        ms = Stats.pingTcp(hp[0], port, 1400);
+                    }
+                    synchronized (done) {
+                        done.put(item.raw, ms);
+                    }
+                });
+            }
+            pool.shutdown();
+            try {
+                pool.awaitTermination(45, java.util.concurrent.TimeUnit.SECONDS);
+            } catch (InterruptedException ignored) {
+            }
+            final Map<String, Long> result = done;
+            runOnUiThread(() -> {
+                extraPings.putAll(result);
+                pinging = false;
+                if (btnPingExtra != null) btnPingExtra.setAlpha(1f);
+                rebuildExtraServers();
+                int ok = 0;
+                for (Long v : result.values()) if (v != null && v >= 0) ok++;
+                if (extraPingStatus != null) {
+                    extraPingStatus.setText("пинг: ответили " + ok + " из " + result.size());
+                }
+            });
+        }, "extra-ping").start();
+    }
+
+    private static String itemProtocol(ConfigItem item) {
+        if (ConfigItem.TYPE_WARP.equals(item.type)) return "WARP";
+        String low = item.raw == null ? "" : item.raw.toLowerCase(Locale.ROOT);
+        if (low.startsWith("vless://")) return "VLESS";
+        if (low.startsWith("vmess://")) return "VMESS";
+        if (low.startsWith("trojan://")) return "TROJAN";
+        if (low.startsWith("ss://")) return "SS";
+        if (low.startsWith("socks://")) return "SOCKS";
+        return "CONFIG";
+    }
+
+    /** Автоопределение страны: флаг в имени, TLD хоста, затем код в имени. */
+    private String detectCountry(ConfigItem item) {
+        String fromFlag = emojiCountry(item.name);
+        if (fromFlag != null) return fromFlag;
+
+        String host = hostPort(item)[0];
+        int dot = host.lastIndexOf('.');
+        if (dot > 0 && dot < host.length() - 1) {
+            String tld = host.substring(dot + 1).toUpperCase(Locale.ROOT);
+            if (tld.equals("UK")) return "GB";
+            if (isIsoCountry(tld)) return tld;
+        }
+
+        String name = item.name == null ? "" : item.name.toUpperCase(Locale.ROOT);
+        Matcher m = NAME_CODE.matcher(name);
+        while (m.find()) {
+            String code = m.group(1);
+            if (code.equals("UK")) return "GB";
+            if (isIsoCountry(code)) return code;
+        }
+        return null;
+    }
+
+    private static String emojiCountry(String s) {
+        if (s == null) return null;
+        for (int i = 0; i < s.length(); ) {
+            int cp = s.codePointAt(i);
+            int step = Character.charCount(cp);
+            if (cp >= 0x1F1E6 && cp <= 0x1F1FF && i + step < s.length()) {
+                int cp2 = s.codePointAt(i + step);
+                if (cp2 >= 0x1F1E6 && cp2 <= 0x1F1FF) {
+                    return "" + (char) ('A' + cp - 0x1F1E6)
+                            + (char) ('A' + cp2 - 0x1F1E6);
+                }
+            }
+            i += step;
+        }
+        return null;
+    }
+
+    /** host/port конфига (WARP — Endpoint, vmess — base64 add/port). */
+    private static String[] hostPort(ConfigItem item) {
+        String host = "";
+        String port = "";
+        String raw = item.raw == null ? "" : item.raw.trim();
+        if (ConfigItem.TYPE_WARP.equals(item.type)) {
+            String ep = fieldValue(raw, "endpoint");
+            if (ep.startsWith("[")) {
+                int end = ep.indexOf(']');
+                if (end > 0) {
+                    host = ep.substring(1, end);
+                    if (end + 2 <= ep.length() && ep.charAt(end + 1) == ':') {
+                        port = ep.substring(end + 2);
+                    }
+                }
+            } else {
+                int colon = ep.lastIndexOf(':');
+                if (colon > 0) {
+                    host = ep.substring(0, colon);
+                    port = ep.substring(colon + 1);
+                } else {
+                    host = ep;
+                }
+            }
+            return new String[]{host, port};
+        }
+        String low = raw.toLowerCase(Locale.ROOT);
+        if (low.startsWith("vmess://")) {
+            try {
+                String b = raw.substring("vmess://".length());
+                int hash = b.indexOf('#');
+                if (hash >= 0) b = b.substring(0, hash);
+                while (b.length() % 4 != 0) b += "=";
+                JSONObject v = new JSONObject(new String(
+                        android.util.Base64.decode(b, android.util.Base64.DEFAULT),
+                        StandardCharsets.UTF_8));
+                host = v.optString("add", "");
+                port = String.valueOf(v.optInt("port", 443));
+            } catch (Throwable ignored) {
+            }
+            return new String[]{host, port};
+        }
+        String body = raw;
+        int scheme = body.indexOf("://");
+        if (scheme >= 0) body = body.substring(scheme + 3);
+        int hash = body.indexOf('#');
+        if (hash >= 0) body = body.substring(0, hash);
+        int q = body.indexOf('?');
+        if (q >= 0) body = body.substring(0, q);
+        int at = body.lastIndexOf('@');
+        if (at >= 0) body = body.substring(at + 1);
+        if (body.startsWith("[")) {
+            int end = body.indexOf(']');
+            if (end > 0) {
+                host = body.substring(1, end);
+                if (end + 2 <= body.length() && body.charAt(end + 1) == ':') {
+                    port = body.substring(end + 2);
+                }
+            }
+        } else {
+            int colon = body.lastIndexOf(':');
+            if (colon > 0 && body.indexOf(':') == colon) {
+                host = body.substring(0, colon);
+                port = body.substring(colon + 1);
+            } else {
+                host = body;
+            }
+        }
+        return new String[]{host, port};
+    }
+
     /* ---------------- WARP ---------------- */
 
     private void setupWarp() {
         setupWarpCountries();
         btnGenWarp.setOnClickListener(v -> generateWarp());
+        if (btnWarpParams != null) btnWarpParams.setOnClickListener(v -> warpParamsDialog());
         btnConnectWarp.setOnClickListener(v -> {
             if (generatedWarpRaw == null || generatedWarpRaw.trim().isEmpty()) {
                 toast("сначала сгенерируй WARP или загрузи конфиг");
@@ -713,6 +1017,130 @@ public class MainActivity extends Activity {
             connectWarp(generatedWarpRaw);
         });
         btnWarpImport.setOnClickListener(v -> pickWarpFile());
+        updateWarpParamsSummary();
+    }
+
+    /* ---- параметры генерации WARP ---- */
+
+    private int warpMtu() {
+        return getSharedPreferences(PREFS, MODE_PRIVATE)
+                .getInt("warp_mtu", WarpRegistrar.DEFAULT_MTU);
+    }
+
+    private int warpPort() {
+        return getSharedPreferences(PREFS, MODE_PRIVATE)
+                .getInt("warp_port", WarpRegistrar.DEFAULT_PORT);
+    }
+
+    private String warpDns() {
+        return getSharedPreferences(PREFS, MODE_PRIVATE)
+                .getString("warp_dns", WarpRegistrar.DEFAULT_DNS);
+    }
+
+    private void updateWarpParamsSummary() {
+        if (warpParamsSummary == null) return;
+        warpParamsSummary.setText("параметры: MTU " + warpMtu()
+                + " · порт " + warpPort() + " · DNS " + warpDns());
+    }
+
+    private interface ParamPick {
+        void onPick(String value);
+    }
+
+    private void addParamRow(LinearLayout box, String title, String[] options,
+                             String current, ParamPick pick) {
+        TextView head = new TextView(this);
+        head.setText(title);
+        head.setTextSize(10);
+        head.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+        head.setTextColor(Color.parseColor("#FF8AA0B0"));
+        head.setPadding(0, dp(8), 0, dp(4));
+        box.addView(head);
+
+        HorizontalScrollView hs = new HorizontalScrollView(this);
+        hs.setHorizontalScrollBarEnabled(false);
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        hs.addView(row);
+
+        for (final String opt : options) {
+            final TextView chip = new TextView(this);
+            chip.setText(opt);
+            chip.setTextSize(11);
+            chip.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+            chip.setGravity(Gravity.CENTER);
+            chip.setPadding(dp(12), dp(7), dp(12), dp(7));
+            chip.setBackgroundResource(R.drawable.settings_dns_chip);
+            chip.setClickable(true);
+            chip.setFocusable(true);
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            lp.setMarginEnd(dp(6));
+            chip.setLayoutParams(lp);
+            chip.setSelected(opt.equals(current));
+            chip.setTextColor(Color.parseColor(opt.equals(current) ? "#FF7CFFE2" : "#FF7A9098"));
+            chip.setOnClickListener(v -> {
+                for (int i = 0; i < row.getChildCount(); i++) {
+                    TextView other = (TextView) row.getChildAt(i);
+                    boolean on = other == chip;
+                    other.setSelected(on);
+                    other.setTextColor(Color.parseColor(on ? "#FF7CFFE2" : "#FF7A9098"));
+                }
+                pick.onPick(opt);
+            });
+            row.addView(chip);
+        }
+        box.addView(hs);
+    }
+
+    /** Диалог «Параметры WARP»: MTU / порт / DNS, применяется к следующей генерации. */
+    private void warpParamsDialog() {
+        final SharedPreferences sp = getSharedPreferences(PREFS, MODE_PRIVATE);
+        final int[] mtu = {warpMtu()};
+        final int[] port = {warpPort()};
+        final String[] dns = {warpDns()};
+
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(18), dp(4), dp(18), dp(4));
+
+        TextView note = new TextView(this);
+        note.setText("WARP — anycast: страна влияет только на метку конфига. "
+                + "MTU 1280 — самый стабильный, 1360/1420 — быстрее.");
+        note.setTextSize(10);
+        note.setTypeface(Typeface.MONOSPACE);
+        note.setTextColor(Color.parseColor("#FF7A9098"));
+        box.addView(note);
+
+        addParamRow(box, "MTU", new String[]{"1280", "1360", "1420"},
+                String.valueOf(mtu[0]), v -> mtu[0] = parseIntSafe(v, WarpRegistrar.DEFAULT_MTU));
+        addParamRow(box, "ПОРТ", new String[]{"2408", "500", "1701", "4500"},
+                String.valueOf(port[0]), v -> port[0] = parseIntSafe(v, WarpRegistrar.DEFAULT_PORT));
+        addParamRow(box, "DNS", new String[]{"1.1.1.1, 1.0.0.1", "8.8.8.8, 8.8.4.4", "1.1.1.1"},
+                dns[0], v -> dns[0] = v);
+
+        new android.app.AlertDialog.Builder(this)
+                .setTitle("Параметры WARP")
+                .setView(box)
+                .setNegativeButton("Отмена", null)
+                .setPositiveButton("Принять", (d, w) -> {
+                    sp.edit()
+                            .putInt("warp_mtu", mtu[0])
+                            .putInt("warp_port", port[0])
+                            .putString("warp_dns", dns[0])
+                            .apply();
+                    updateWarpParamsSummary();
+                    toast("параметры WARP: MTU " + mtu[0] + ", порт " + port[0]);
+                })
+                .show();
+    }
+
+    private static int parseIntSafe(String s, int fallback) {
+        try {
+            return Integer.parseInt(s.trim());
+        } catch (Throwable t) {
+            return fallback;
+        }
     }
 
     /* ---- выбор страны для генерации WARP ---- */
@@ -964,30 +1392,26 @@ public class MainActivity extends Activity {
         final String want = "random".equals(warpCountry)
                 ? WARP_COUNTRIES[new Random().nextInt(WARP_COUNTRIES.length)]
                 : warpCountry;
-        warpStatus.setText("генерация ключа · " + countryFlag(want) + " " + warpCountryName(want) + "...");
+        final int mtu = warpMtu();
+        final int port = warpPort();
+        final String dns = warpDns();
+        warpStatus.setText("регистрирую ключ в Cloudflare · " + countryFlag(want) + " "
+                + warpCountryName(want) + " · MTU " + mtu + " · порт " + port + "...");
         new Thread(() -> {
             String cfg = null;
             String err = null;
             try {
-                cfg = fetchWarpConfig(want);
+                cfg = WarpRegistrar.register(mtu, port, dns);
             } catch (Throwable t) {
-                err = String.valueOf(t.getMessage());
+                err = t.getMessage() == null ? t.toString() : t.getMessage();
             }
-            if (cfg == null) {
-                // фолбэк — встроенный рабочий конфиг
-                try {
-                    cfg = readAsset("warp_test.conf");
-                    err = (err == null ? "" : err + " ") + "(взят встроенный)";
-                } catch (Throwable ignored) {
-                }
-            }
-            if (cfg != null) cfg = stampWarpCountry(cfg, want);
             final String outCfg = cfg;
             final String outErr = err;
             runOnUiThread(() -> {
                 btnGenWarp.setEnabled(true);
                 if (outCfg == null) {
-                    warpStatus.setText("не удалось сгенерировать" + (outErr != null ? ": " + outErr : ""));
+                    warpStatus.setText("не удалось сгенерировать: " + outErr);
+                    toast("cloudflare не ответил: " + outErr);
                     return;
                 }
                 String label = "WARP · " + countryFlag(want) + " " + warpCountryName(want);
@@ -997,43 +1421,10 @@ public class MainActivity extends Activity {
                 addConfigItem(new ConfigItem(ConfigItem.TYPE_WARP, label, outCfg));
                 refreshWarpUi();
                 warpStatus.setText("готово ✓ " + countryFlag(want) + " " + warpCountryName(want)
-                        + (outErr != null && outErr.contains("встроенный") ? " (встроенный)" : ""));
+                        + " · MTU " + mtu + " · порт " + port);
                 toast("WARP: " + warpCountryName(want));
             });
         }, "warp-gen").start();
-    }
-
-    /** Помечаем конфиг страной и случайным хвостом, чтобы записи не схлопывались. */
-    private static String stampWarpCountry(String cfg, String code) {
-        return "# WARP " + code + " " + Long.toHexString(System.nanoTime()) + "\n" + cfg;
-    }
-
-    private String fetchWarpConfig(String country) throws Exception {
-        String url = WARP_API + (country == null || country.isEmpty() ? "" : "?country=" + country);
-        HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
-        c.setConnectTimeout(15000);
-        c.setReadTimeout(20000);
-        c.setRequestMethod("GET");
-        c.setRequestProperty("User-Agent", "CyberPortalLite/1.0");
-        try {
-            int code = c.getResponseCode();
-            if (code < 200 || code >= 300) throw new IllegalStateException("http " + code);
-            ByteArrayOutputStream bos = new ByteArrayOutputStream();
-            InputStream in = c.getInputStream();
-            byte[] buf = new byte[8192];
-            int n;
-            while ((n = in.read(buf)) > 0) bos.write(buf, 0, n);
-            in.close();
-            JSONObject root = new JSONObject(new String(bos.toByteArray(), StandardCharsets.UTF_8));
-            JSONObject content = root.optJSONObject("content");
-            if (content == null) throw new IllegalStateException("нет content");
-            String b64 = content.optString("configBase64", "");
-            if (b64.isEmpty()) throw new IllegalStateException("нет configBase64");
-            byte[] dec = android.util.Base64.decode(b64, android.util.Base64.DEFAULT);
-            return new String(dec, StandardCharsets.UTF_8);
-        } finally {
-            c.disconnect();
-        }
     }
 
     private void saveWarp(String raw) {
@@ -1070,7 +1461,7 @@ public class MainActivity extends Activity {
         items.add(0, item);
         selected = 0;
         Store.save(this, items);
-        adapter.notifyDataSetChanged();
+        rebuildExtraServers();
     }
 
     private String readAsset(String name) throws Exception {
@@ -1298,7 +1689,6 @@ public class MainActivity extends Activity {
             outerCircle.setImageResource(R.drawable.outer_circle_background_connected);
             middleCircle.setImageResource(R.drawable.middle_circle_background_connected);
             powerIcon.setImageResource(R.drawable.power_icon_connected);
-            actionPanelLabel.setText("СТАТУС");
             connectionInstruction.setText("Нажмите для отключения");
             String l1 = Stats.line(statRx, statTx, statPing);
             String l2 = Stats.total(statRxTotal, statTxTotal);
@@ -1311,8 +1701,7 @@ public class MainActivity extends Activity {
             outerCircle.setImageResource(R.drawable.outer_circle_background_connecting);
             middleCircle.setImageResource(R.drawable.middle_circle_background_connecting);
             powerIcon.setImageResource(R.drawable.power_icon_disconnected);
-            actionPanelLabel.setText("СТАТУС");
-            connectionInstruction.setText("идёт подключение...\nподожди несколько секунд");
+            connectionInstruction.setText("устанавливаю защищённый канал...");
             trafficStatsText.setText("—");
             exitNodePing.setText("—");
         } else {
@@ -1322,8 +1711,7 @@ public class MainActivity extends Activity {
             outerCircle.setImageResource(R.drawable.outer_circle_background_disconnected);
             middleCircle.setImageResource(R.drawable.middle_circle_background_disconnected);
             powerIcon.setImageResource(R.drawable.power_icon_disconnected);
-            actionPanelLabel.setText("СТАТУС");
-            connectionInstruction.setText("◀ Нажми кнопку слева");
+            connectionInstruction.setText("нажми кнопку, чтобы подключиться");
             trafficStatsText.setText("—");
             exitNodePing.setText("—");
         }
@@ -1386,7 +1774,7 @@ public class MainActivity extends Activity {
             items.addAll(got);
             selected = items.size() - got.size();
             Store.save(this, items);
-            adapter.notifyDataSetChanged();
+            rebuildExtraServers();
             input.setText("");
             appendLog("добавлено: " + got.size());
             refreshStatus();
@@ -1401,7 +1789,7 @@ public class MainActivity extends Activity {
         items.remove(pos);
         selected = Math.max(0, pos - 1);
         Store.save(this, items);
-        adapter.notifyDataSetChanged();
+        rebuildExtraServers();
         refreshStatus();
     }
 
@@ -1435,7 +1823,7 @@ public class MainActivity extends Activity {
                     items.addAll(got);
                     selected = items.size() - got.size();
                     Store.save(this, items);
-                    adapter.notifyDataSetChanged();
+                    rebuildExtraServers();
                     appendLog("подписка: +" + got.size() + " конфигов");
                     refreshStatus();
                 });
@@ -1645,7 +2033,7 @@ public class MainActivity extends Activity {
         }
         if (added > 0) {
             Store.save(this, items);
-            runOnUiThread(() -> adapter.notifyDataSetChanged());
+            runOnUiThread(() -> rebuildExtraServers());
         }
         return added;
     }
