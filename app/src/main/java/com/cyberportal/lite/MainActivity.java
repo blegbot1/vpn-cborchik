@@ -35,6 +35,7 @@ import android.widget.Toast;
 
 import com.cybportal.bs.NeonEdgeView;
 import com.cybportal.bs.OrbitRingView;
+import com.cybportal.bs.TrafficGraphView;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -107,6 +108,7 @@ public class MainActivity extends Activity {
     private ImageView powerIcon;
     private OrbitRingView orbitRing;
     private NeonEdgeView neonEdge;
+    private TrafficGraphView trafficGraph;
     private TextView brandTitle;
 
     /* анимации */
@@ -173,6 +175,7 @@ public class MainActivity extends Activity {
                 statPing = intent.getLongExtra(EXTRA_PING, -1);
                 statRxTotal = intent.getLongExtra(EXTRA_RX_TOTAL, -1);
                 statTxTotal = intent.getLongExtra(EXTRA_TX_TOTAL, -1);
+                if (trafficGraph != null) trafficGraph.push(statRx, statTx);
                 refreshStatus();
                 return;
             }
@@ -225,6 +228,7 @@ public class MainActivity extends Activity {
         powerIcon = findViewById(R.id.power_icon);
         orbitRing = findViewById(R.id.orbit_ring);
         neonEdge = findViewById(R.id.neon_edge);
+        trafficGraph = findViewById(R.id.traffic_graph);
         brandTitle = findViewById(R.id.brand_title);
 
         modeAutomatic = findViewById(R.id.mode_automatic);
@@ -1174,6 +1178,7 @@ public class MainActivity extends Activity {
         statPing = -1;
         statRxTotal = -1;
         statTxTotal = -1;
+        if (trafficGraph != null) trafficGraph.clear();
     }
 
     private void refreshStatus() {

@@ -254,6 +254,12 @@
                 android:textColor="#ff8aaa98"
                 android:textSize="13sp"
                 android:textStyle="bold" />
+
+            <com.cybportal.bs.TrafficGraphView
+                android:id="@+id/traffic_graph"
+                android:layout_width="match_parent"
+                android:layout_height="56dp"
+                android:layout_marginTop="6dp" />
         </LinearLayout>
 
         <!-- ip check -->
