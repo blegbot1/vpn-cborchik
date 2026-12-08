@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- мягкое неоновое свечение под круглой кнопкой -->
+<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+    <item>
+        <shape android:shape="oval">
+            <gradient
+                android:type="radial"
+                android:gradientRadius="118dp"
+                android:startColor="#00000000"
+                android:centerColor="#804BFFD8"
+                android:endColor="#004BFFD8" />
+        </shape>
+    </item>
+</layer-list>

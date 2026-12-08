@@ -140,9 +140,15 @@ public class ConnectRingView extends View implements Runnable {
             float sweepAngle = 24f + 320f * p;
             float alpha = 0.55f + 0.45f * p;
 
-            glowPaint.setStrokeWidth(stroke * 2.6f);
+            // широкое внешнее свечение + плотное ядро: больше неона
+            glowPaint.setStrokeWidth(stroke * 5.4f);
             glowPaint.setShader(sweep);
-            glowPaint.setAlpha((int) (90 * alpha));
+            glowPaint.setAlpha((int) (52 * alpha));
+            canvas.drawArc(oval, -90f, sweepAngle, false, glowPaint);
+
+            glowPaint.setStrokeWidth(stroke * 2.8f);
+            glowPaint.setShader(sweep);
+            glowPaint.setAlpha((int) (132 * alpha));
             canvas.drawArc(oval, -90f, sweepAngle, false, glowPaint);
             glowPaint.setShader(null);
 
@@ -164,9 +170,14 @@ public class ConnectRingView extends View implements Runnable {
             float breathe = 0.65f + 0.35f * (0.5f + 0.5f * (float) Math.sin(t * 2.1f));
             float flash = elapsed < 650L ? 1f - (elapsed / 650f) : 0f;
 
-            glowPaint.setStrokeWidth(stroke * 3.2f);
+            glowPaint.setStrokeWidth(stroke * 6.0f);
             glowPaint.setShader(sweep);
-            glowPaint.setAlpha((int) (80 * breathe + 90 * flash));
+            glowPaint.setAlpha((int) (46 * breathe + 40 * flash));
+            canvas.drawArc(oval, 0f, 360f, false, glowPaint);
+
+            glowPaint.setStrokeWidth(stroke * 3.6f);
+            glowPaint.setShader(sweep);
+            glowPaint.setAlpha((int) (112 * breathe + 90 * flash));
             canvas.drawArc(oval, 0f, 360f, false, glowPaint);
             glowPaint.setShader(null);
 

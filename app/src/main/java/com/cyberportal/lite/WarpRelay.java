@@ -1,7 +1,6 @@
 package com.cyberportal.lite;
 
 import android.net.VpnService;
-import android.util.Log;
 
 import java.net.DatagramPacket;
 import java.net.DatagramSocket;
@@ -46,7 +45,7 @@ final class WarpRelay {
         relay.downThread = new Thread(relay::pumpDown, "warp-relay-down");
         relay.upThread.start();
         relay.downThread.start();
-        Log.i(TAG, "relay 127.0.0.1:" + relay.port() + " -> " + host + ":" + port);
+        AppLog.i(TAG, "relay 127.0.0.1:" + relay.port() + " -> " + host + ":" + port);
         return relay;
     }
 
@@ -63,7 +62,7 @@ final class WarpRelay {
         try {
             service.protect(remote);
         } catch (Throwable e) {
-            Log.w(TAG, "protect relay socket: " + e);
+            AppLog.w(TAG, "protect relay socket: " + e);
         }
     }
 
@@ -85,6 +84,8 @@ final class WarpRelay {
             try {
                 DatagramPacket p = new DatagramPacket(buf, buf.length);
                 local.receive(p);
+                // слушаем только loopback: иначе локальный UDP могли подсунуть
+                if (!p.getAddress().isLoopbackAddress()) continue;
                 client = p.getSocketAddress();
                 int n = p.getLength();
                 if (n >= 4 && buf[0] >= 1 && buf[0] <= 4) {
@@ -95,7 +96,7 @@ final class WarpRelay {
                 remote.send(new DatagramPacket(buf, n, target));
             } catch (SocketTimeoutException ignored) {
             } catch (Throwable t) {
-                if (running) Log.w(TAG, "up: " + t);
+                if (running) AppLog.w(TAG, "up: " + t);
                 return;
             }
         }
@@ -107,6 +108,11 @@ final class WarpRelay {
             try {
                 DatagramPacket p = new DatagramPacket(buf, buf.length);
                 remote.receive(p);
+                // отбрасываем пакеты не от целевого WARP-эндпоинта
+                SocketAddress src = p.getSocketAddress();
+                if (!(src instanceof InetSocketAddress)) continue;
+                InetAddress srcAddr = ((InetSocketAddress) src).getAddress();
+                if (srcAddr == null || !srcAddr.equals(target.getAddress())) continue;
                 SocketAddress dst = client;
                 if (dst == null) continue;
                 int n = p.getLength();
@@ -118,7 +124,7 @@ final class WarpRelay {
                 local.send(new DatagramPacket(buf, n, dst));
             } catch (SocketTimeoutException ignored) {
             } catch (Throwable t) {
-                if (running) Log.w(TAG, "down: " + t);
+                if (running) AppLog.w(TAG, "down: " + t);
                 return;
             }
         }

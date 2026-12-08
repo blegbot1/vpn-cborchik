@@ -128,7 +128,7 @@ public class ModMatrixBg extends View implements Runnable {
                 new float[]{0f, 0.45f, 1f}, Shader.TileMode.CLAMP));
 
         scanShader = new LinearGradient(0f, -26f, 0f, 26f,
-                new int[]{0x0000FFC8, 0x1E4BFFD8, 0x0000FFC8},
+                new int[]{0x0000FFC8, 0x364BFFD8, 0x0000FFC8},
                 new float[]{0f, 0.5f, 1f}, Shader.TileMode.CLAMP);
 
         ready = true;
@@ -161,7 +161,7 @@ public class ModMatrixBg extends View implements Runnable {
         // свечение над горизонтом
         Paint glowBand = new Paint();
         glowBand.setShader(new LinearGradient(0, horizon - h * 0.16f, 0, horizon,
-                0x0016FFB4, 0x2A16FFB4, Shader.TileMode.CLAMP));
+                0x0022FFC4, 0x3A16FFB4, Shader.TileMode.CLAMP));
         c.drawRect(0, horizon - h * 0.16f, w, horizon, glowBand);
 
         // горизонтальные линии с перспективой
@@ -184,8 +184,8 @@ public class ModMatrixBg extends View implements Runnable {
         }
         // сама линия горизонта
         Paint horizonPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
-        horizonPaint.setColor(0x664BFFD8);
-        horizonPaint.setStrokeWidth(1.4f);
+        horizonPaint.setColor(0xAA4BFFD8);
+        horizonPaint.setStrokeWidth(1.8f);
         c.drawLine(0, horizon, w, horizon, horizonPaint);
 
         // редкие базовые звёзды (для плотности)
@@ -279,7 +279,7 @@ public class ModMatrixBg extends View implements Runnable {
 
     private void resetCol(int i, boolean first) {
         seed[i] = (seed[i] == 0 ? (i * 131) + 17 : (seed[i] * 1103515245) + 12345) & Integer.MAX_VALUE;
-        len[i] = (seed[i] % 12) + 8;
+        len[i] = (seed[i] % 8) + 5;
         speed[i] = ((seed[i] % 130) * 0.0016f) + 0.22f;
         phaseSpeed[i] = ((seed[i] % 90) * 1.2E-4f) + 0.008f;
         phase[i] = (seed[i] % 1000) / 10.0f;
@@ -340,7 +340,7 @@ public class ModMatrixBg extends View implements Runnable {
         if (nebulaBmp != null) {
             int nx = (int) (Math.sin(t * 0.05f) * 14f);
             int ny = (int) (Math.cos(t * 0.037f) * 10f);
-            bmpPaint.setAlpha(190);
+            bmpPaint.setAlpha(225);
             canvas.drawBitmap(nebulaBmp, nx, ny, bmpPaint);
             bmpPaint.setAlpha(255);
         }
@@ -429,7 +429,7 @@ public class ModMatrixBg extends View implements Runnable {
             if (head > -fontSize && head < h + fontSize) {
                 canvas.save();
                 canvas.translate(x, head + baseline - fontSize * 0.3f);
-                glowPaint.setAlpha(150);
+                glowPaint.setAlpha(80);
                 canvas.drawCircle(0, 0, fontSize * 1.15f, glowPaint);
                 canvas.restore();
             }
@@ -446,13 +446,13 @@ public class ModMatrixBg extends View implements Runnable {
                 int alpha;
                 int r, g, b;
                 if (row == 0) {
-                    alpha = 235; r = 190; g = 255; b = 226;          // белая голова
+                    alpha = 190; r = 190; g = 255; b = 226;          // голова
                 } else if (row == 1) {
-                    alpha = 130; r = 90; g = 255; b = 190;
+                    alpha = 92; r = 90; g = 255; b = 190;
                 } else {
                     float fade = 1f - (((float) row) / count);
-                    alpha = (int) (fade * fade * 90f + 6f);
-                    r = 24; g = 214; b = 156;                        // неоновый бирюзовый
+                    alpha = (int) (fade * fade * 52f + 4f);
+                    r = 24; g = 214; b = 156;                        // приглушённый неон
                 }
                 char cur = glyphAt(i, row, f16);
                 int a0 = (int) (alpha * (1f - smooth));

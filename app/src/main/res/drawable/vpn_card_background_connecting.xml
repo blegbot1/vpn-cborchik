@@ -3,9 +3,9 @@
   xmlns:android="http://schemas.android.com/apk/res/android">
     <gradient
         android:angle="90"
-        android:startColor="#E60E1E2A"
-        android:centerColor="#E6091119"
-        android:endColor="#E6040709" />
-    <stroke android:width="1.4dip" android:color="#B36A9AFF" />
-    <corners android:radius="18.0dip" />
+        android:startColor="#CC0E1E2A"
+        android:centerColor="#B3091119"
+        android:endColor="#B3040709" />
+    <stroke android:width="1.3dip" android:color="#AA6A9AFF" />
+    <corners android:radius="22.0dip" />
 </shape>

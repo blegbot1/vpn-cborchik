@@ -4,18 +4,18 @@ import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
-import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.net.VpnService;
 import android.os.Build;
 import android.os.ParcelFileDescriptor;
-import android.util.Log;
 
 import java.io.File;
 import java.io.FileOutputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.UUID;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
 import gfvpnclient.ClientConfig;
 import gfvpnclient.ClientResult;
@@ -28,6 +28,11 @@ import io.github.romanvht.byedpi.core.TProxyService;
 /**
  * Подключение к серверам через встроенный движок libgojni.so.
  * VpnService TUN -> hev-socks5-tunnel -> 127.0.0.1:<port из Gfvpnclient.start()>.
+ *
+ * Нативные объекты (движок, hev) общие на процесс, поэтому каждая сессия
+ * помечается номером (gen): старый worker не имеет права освободить ресурсы
+ * нового туннеля. Остановка движка вынесена в отдельный поток — нативный stop
+ * может ждать сетевой start и вешать main thread (ANR).
  */
 public class EngineVpnService extends VpnService {
 
@@ -51,18 +56,30 @@ public class EngineVpnService extends VpnService {
     private static volatile int socksPort = -1;
 
     private ParcelFileDescriptor tun;
+    /** какой сессии принадлежит tun: старый worker не должен закрыть новый туннель */
+    private volatile int tunGen;
     private Thread worker;
     private volatile boolean statsStop;
     private final Object startLock = new Object();
     /** lock общий на процесс: движок один, а экземпляров сервиса может быть два при рестарте */
     private static final Object nativeLock = new Object();
     private volatile boolean starting;
-    private volatile boolean engineStarted;
-    private volatile boolean hevStarted;
+    /** нативные ресурсы тоже глобальные: помним, какая сессия их создала */
+    private static volatile boolean engineStarted;
+    private static volatile boolean hevStarted;
+    private static volatile int engineGen;
+    private static volatile int hevGen;
     private volatile boolean stopRequested;
     private volatile boolean destroyed;
     /** номер сессии: старый worker/статистика не имеют права трогать новый туннель */
     private static volatile int runGen;
+
+    /** остановка в фоне: нативный stop может ждать сетевой start и вешать main thread */
+    private static final ExecutorService stopExec = Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r, "engine-stop");
+        t.setDaemon(true);
+        return t;
+    });
 
     public static boolean isRunning() {
         return running;
@@ -91,7 +108,9 @@ public class EngineVpnService extends VpnService {
     public int onStartCommand(Intent intent, int flags, int startId) {
         String action = intent == null ? null : intent.getAction();
         if (ACTION_STOP.equals(action) || intent == null) {
-            stopAll();
+            final int g = runGen;
+            markStopFlags();
+            stopExec.execute(() -> releaseNatives(g));
             try { stopForeground(STOP_FOREGROUND_REMOVE); } catch (Throwable ignored) { }
             stopSelf();
             return START_NOT_STICKY;
@@ -99,6 +118,7 @@ public class EngineVpnService extends VpnService {
 
         // повторный старт: гасим старую сессию, но только в фоновом worker —
         // нативный stop может ждать сетевой start и вешать main thread
+        final int prevGen = runGen;
         if (running || starting || (worker != null && worker.isAlive())) {
             stopRequested = true;
             statsStop = true;
@@ -107,7 +127,7 @@ public class EngineVpnService extends VpnService {
         synchronized (startLock) {
             starting = true;
         }
-        Log.i(TAG, "start selection=" + intent.getStringExtra(EXTRA_SELECTION));
+        AppLog.i(TAG, "start selection=" + intent.getStringExtra(EXTRA_SELECTION));
 
         startForeground(NOTIF_ID, notification("подключение..."));
 
@@ -122,7 +142,8 @@ public class EngineVpnService extends VpnService {
                 } catch (InterruptedException ignored) {
                 }
             }
-            stopAll(true);
+            // освобождаем ресурсы прошлой сессии, не трогая новую
+            stopAll(prevGen, true);
             if (destroyed) return;
             stopRequested = false;
             statsStop = false;
@@ -160,6 +181,7 @@ public class EngineVpnService extends VpnService {
             ParcelFileDescriptor myTun = b.establish();
             if (myTun == null) throw new IllegalStateException("establish() вернул null");
             tun = myTun;
+            tunGen = gen;
             if (cancelled(gen)) {
                 closeTun(myTun);
                 return;
@@ -172,14 +194,14 @@ public class EngineVpnService extends VpnService {
                     String msg = status == null ? "" : status;
                     if (detail != null && !detail.isEmpty()) msg = msg + " | " + detail;
                     lastStatus = msg;
-                    Log.i(TAG, "status: " + msg);
+                    AppLog.i(TAG, "status: " + msg);
                     broadcast("статус: " + msg);
                 }
             });
             Gfvpnclient.setNodeInfoCallback(new NodeInfoCallback() {
                 @Override
                 public void onNodeInfoUpdate(long id, String a, String b2, String c, String d, String e) {
-                    Log.i(TAG, "node " + id + ": " + a + " " + b2 + " " + c + " " + d + " " + e);
+                    AppLog.i(TAG, "node " + id + ": " + a + " " + b2 + " " + c + " " + d + " " + e);
                     String label = (c == null || c.isEmpty()) ? a : c;
                     if (label != null && !label.isEmpty()) broadcast("сервер: " + label);
                 }
@@ -206,41 +228,46 @@ public class EngineVpnService extends VpnService {
                 return;
             }
             ClientResult res;
-            engineStarted = true;
             synchronized (nativeLock) {
+                if (cancelled(gen)) throw new IllegalStateException("остановлено");
+                engineGen = gen;
+                engineStarted = true;
                 res = Gfvpnclient.start(cfg);
             }
             if (cancelled(gen)) {
-                releaseNatives();
+                releaseNatives(gen);
                 return;
             }
             Exception err = res == null ? new IllegalStateException("start() вернул null") : res.getError();
             if (err != null) {
                 broadcast("движок: ошибка " + err.getMessage());
-                Log.e(TAG, "engine error", err);
-                stopAll();
+                AppLog.e(TAG, "engine error", err);
+                stopAll(gen, false);
                 try { stopForeground(STOP_FOREGROUND_REMOVE); } catch (Throwable ignored) { }
                 stopSelf();
                 return;
             }
 
             int port = (int) res.getPort();
-            Log.i(TAG, "engine port " + port);
+            AppLog.i(TAG, "engine port " + port);
             if (port <= 0) throw new IllegalStateException("движок не дал socks-порт");
 
             File hev = new File(getCacheDir(), "cplite-engine.yaml");
             write(hev, hevConfig(port));
             try {
                 synchronized (nativeLock) {
-                    if (statsStop) return;
+                    if (statsStop || cancelled(gen)) throw new IllegalStateException("остановлено");
+                    // флаг ставим только после успешного старта: иначе stop дёрнется
+                    // на неинициализированном туннеле и движок упадёт
+                    TProxyService.TProxyStartService(hev.getAbsolutePath(), myTun.getFd());
                     hevStarted = true;
-                    TProxyService.TProxyStartService(hev.getAbsolutePath(), tun.getFd());
+                    hevGen = gen;
                 }
             } catch (Throwable t) {
                 throw new IllegalStateException("hev не стартовал: " + t);
             }
             if (cancelled(gen)) {
-                releaseNatives();
+                releaseNatives(gen);
                 return;
             }
 
@@ -248,16 +275,17 @@ public class EngineVpnService extends VpnService {
             running = true;
             updateNotification("подключено");
             broadcast("статус: подключено (vpn-cborchik, порт " + port + ")");
+            AppLog.i(TAG, "connected via socks " + port);
             startStats(port, gen);
         } catch (Throwable t) {
             if (cancelled(gen)) {
                 // это старая сессия: новый старт уже ждёт её смерти
-                releaseNatives();
+                releaseNatives(gen);
                 return;
             }
-            Log.e(TAG, "start failed", t);
+            AppLog.e(TAG, "start failed", t);
             broadcast("ошибка: " + t);
-            stopAll();
+            stopAll(gen, false);
             try { stopForeground(STOP_FOREGROUND_REMOVE); } catch (Throwable ignored) { }
             stopSelf();
         } finally {
@@ -267,12 +295,14 @@ public class EngineVpnService extends VpnService {
         }
     }
 
-    /** освободить нативные ресурсы текущей сессии (без смены stopRequested) */
-    private void releaseNatives() {
+    /** освободить нативные ресурсы конкретной сессии; чужие не трогаем */
+    private void releaseNatives(int gen) {
+        if (gen <= 0) return;
         try {
             synchronized (nativeLock) {
-                if (hevStarted) {
+                if (hevStarted && hevGen == gen) {
                     hevStarted = false;
+                    hevGen = 0;
                     TProxyService.TProxyStopService();
                 }
             }
@@ -280,14 +310,15 @@ public class EngineVpnService extends VpnService {
         }
         try {
             synchronized (nativeLock) {
-                if (engineStarted) {
+                if (engineStarted && engineGen == gen) {
                     engineStarted = false;
+                    engineGen = 0;
                     Gfvpnclient.stop();
                 }
             }
         } catch (Throwable ignored) {
         }
-        closeTun(tun);
+        if (tunGen == gen) closeTun(tun);
     }
 
     private void closeTun(ParcelFileDescriptor fd) {
@@ -295,12 +326,16 @@ public class EngineVpnService extends VpnService {
             if (fd != null) fd.close();
         } catch (Throwable ignored) {
         }
-        if (tun == fd) tun = null;
+        if (tun == fd) {
+            tun = null;
+            tunGen = 0;
+        }
     }
 
     /**
      * Живая статистика движка: TProxyGetStats даёт [tx_packets, tx_bytes,
-     * rx_packets, rx_bytes]; пинг меряем через локальный SOCKS (реальный туннель).
+     * rx_packets, rx_bytes]; пинг меряем через TCP до 1.1.1.1 (приложение
+     * исключено из VPN, поэтому это реальный путь).
      */
     private void startStats(final int port, final int gen) {
         Thread t = new Thread(() -> {
@@ -325,7 +360,7 @@ public class EngineVpnService extends VpnService {
                         rx = s[3];
                     }
                 } catch (Throwable e) {
-                    Log.w(TAG, "stats failed: " + e);
+                    AppLog.w(TAG, "stats failed: " + e);
                 }
                 long now = System.currentTimeMillis();
                 long rxSpeed = -1;
@@ -387,31 +422,35 @@ public class EngineVpnService extends VpnService {
         return s.toString();
     }
 
-    private void stopAll() {
-        stopAll(false);
-    }
-
-    private void stopAll(boolean silent) {
-        boolean was = running;
+    private void markStopFlags() {
         stopRequested = true;
         statsStop = true;
         running = false;
         starting = false;
         socksPort = -1;
-        releaseNatives();
+    }
+
+    private void stopAll(int gen, boolean silent) {
+        boolean was = running;
+        markStopFlags();
+        releaseNatives(gen);
         if (was && !silent) broadcast("статус: отключено");
     }
 
     @Override
     public void onRevoke() {
-        stopAll();
+        final int g = runGen;
+        markStopFlags();
+        stopExec.execute(() -> releaseNatives(g));
         stopSelf();
     }
 
     @Override
     public void onDestroy() {
         destroyed = true;
-        stopAll();
+        final int g = runGen;
+        markStopFlags();
+        stopExec.execute(() -> releaseNatives(g));
         super.onDestroy();
     }
 

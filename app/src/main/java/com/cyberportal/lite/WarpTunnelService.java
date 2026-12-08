@@ -8,9 +8,11 @@ import android.content.Intent;
 import android.net.VpnService;
 import android.os.Build;
 import android.os.ParcelFileDescriptor;
-import android.util.Log;
 
 import org.amnezia.awg.GoBackend;
+
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
 /**
  * Ручной WARP / WireGuard / AmneziaWG через libam-go.so.
@@ -30,11 +32,16 @@ public class WarpTunnelService extends VpnService {
     private static volatile String lastStatus = "";
 
     private Thread worker;
-    private ParcelFileDescriptor tun;
     private volatile int handle = -1;
     /** сериализует все нативные вызовы awg (turnOn/getConfig/turnOff) — иначе use-after-free. */
     /** lock общий на процесс: libam-go один, экземпляров сервиса при рестарте может быть два */
     private static final Object nativeLock = new Object();
+    /** нативный turnOff — в фоне, чтобы не вешать main thread (onRevoke/onDestroy) */
+    private static final ExecutorService stopExec = Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r, "awg-stop");
+        t.setDaemon(true);
+        return t;
+    });
     private volatile boolean monitorStop;
     /** номер запуска: старый worker обязан умереть, даже если monitorStop сброшен. */
     private static volatile long runGen;
@@ -79,15 +86,16 @@ public class WarpTunnelService extends VpnService {
             return START_NOT_STICKY;
         }
 
-        // повторный старт поверх активного туннеля — сначала снять старый
+        // повторный старт поверх активного туннеля — сначала снять старый.
+        // startForeground вызываем ДО любого нативного stop: иначе система
+        // успевает убить сервис за невызов startForeground (ANR/краш).
+        startForeground(NOTIF_ID, notification("подключение..."));
         if (running) {
             stopTunnel();
         }
         monitorStop = false;
         final long gen = ++runGen;
         myGen = gen;
-
-        startForeground(NOTIF_ID, notification("подключение..."));
 
         final String raw = intent.getStringExtra(EXTRA_RAW);
         if (raw == null || raw.trim().isEmpty()) {
@@ -123,7 +131,7 @@ public class WarpTunnelService extends VpnService {
     private void runTunnel(String raw, long gen) {
         try {
             WarpConfig cfg = WarpConfig.parse(raw);
-            Log.i(TAG, "awg version " + GoBackend.awgVersion());
+            AppLog.i(TAG, "awg version " + GoBackend.awgVersion());
 
             String base = resolveEndpoint(cfg.raw);
             byte[] reserved = reservedBytes(cfg.raw);
@@ -143,7 +151,7 @@ public class WarpTunnelService extends VpnService {
                         r = WarpRelay.start(this, realHost, parseIntSafe(port, 2408), reserved);
                         ini = withPort(base, String.valueOf(r.port()));
                     } catch (Throwable e) {
-                        Log.w(TAG, "relay start failed: " + e);
+                        AppLog.w(TAG, "relay start failed: " + e);
                         ini = withPort(base, port);
                     }
                 } else {
@@ -166,11 +174,15 @@ public class WarpTunnelService extends VpnService {
                 }
                 for (String addr : cfg.addresses) {
                     String[] cidr = splitCidr(addr);
-                    if (cidr != null) b.addAddress(cidr[0], Integer.parseInt(cidr[1]));
+                    if (cidr == null) continue;
+                    try { b.addAddress(cidr[0], Integer.parseInt(cidr[1])); }
+                    catch (Throwable ignored) { }
                 }
                 for (String route : cfg.allowedIps) {
                     String[] cidr = splitCidr(route);
-                    if (cidr != null) b.addRoute(cidr[0], Integer.parseInt(cidr[1]));
+                    if (cidr == null) continue;
+                    try { b.addRoute(cidr[0], Integer.parseInt(cidr[1])); }
+                    catch (Throwable ignored) { }
                 }
                 for (String dns : cfg.dns) {
                     String ip = dns.contains("/") ? dns.substring(0, dns.indexOf('/')) : dns;
@@ -207,9 +219,9 @@ public class WarpTunnelService extends VpnService {
                     lastErr = "awgTurnOn код " + h;
                     continue;
                 }
-                try { protect(GoBackend.awgGetSocketV4(h)); } catch (Throwable e) { Log.w(TAG, "protect v4: " + e); }
-                try { protect(GoBackend.awgGetSocketV6(h)); } catch (Throwable e) { Log.w(TAG, "protect v6: " + e); }
-                Log.i(TAG, "endpoint port " + port + " handle " + h
+                try { protect(GoBackend.awgGetSocketV4(h)); } catch (Throwable e) { AppLog.w(TAG, "protect v4: " + e); }
+                try { protect(GoBackend.awgGetSocketV6(h)); } catch (Throwable e) { AppLog.w(TAG, "protect v6: " + e); }
+                AppLog.i(TAG, "endpoint port " + port + " handle " + h
                         + (r != null ? " via relay " + r.port() : ""));
 
                 boolean ok = waitHandshake(h, 4500, gen);
@@ -217,10 +229,10 @@ public class WarpTunnelService extends VpnService {
                     good = h;
                     relay = r;
                     displayEndpoint = r != null ? realHost + ":" + port : "";
-                    Log.i(TAG, "handshake ok on port " + port);
+                    AppLog.i(TAG, "handshake ok on port " + port);
                     break;
                 }
-                Log.w(TAG, "no handshake on port " + port + ", next");
+                AppLog.w(TAG, "no handshake on port " + port + ", next");
                 synchronized (nativeLock) {
                     // handle ещё не публиковался, поэтому только этот поток мог владеть h
                     try { GoBackend.awgTurnOff(h); } catch (Throwable ignored) { }
@@ -258,7 +270,7 @@ public class WarpTunnelService extends VpnService {
             broadcast("статус: подключено (warp/amneziawg)");
             startMonitor(good, gen);
         } catch (Throwable t) {
-            Log.e(TAG, "start failed", t);
+            AppLog.e(TAG, "start failed", t);
             if (gen != runGen) {
                 // это старый worker: не трогаем новый туннель
                 return;
@@ -440,7 +452,7 @@ public class WarpTunnelService extends VpnService {
                     }
                     u = Stats.parseUapi(cfg);
                 } catch (Throwable e) {
-                    Log.w(TAG, "uapi failed: " + e);
+                    AppLog.w(TAG, "uapi failed: " + e);
                     continue;
                 }
 
@@ -469,7 +481,7 @@ public class WarpTunnelService extends VpnService {
                 broadcastStats(rxSpeed, txSpeed, lastPing, u.rx, u.tx, u.handshakeSec, shownEndpoint);
 
                 if (tick % 30 == 0) {
-                    Log.i(TAG, "uapi: " + (u.rx + "/" + u.tx + " hs=" + u.handshakeSec + " " + shownEndpoint));
+                    AppLog.i(TAG, "uapi: " + (u.rx + "/" + u.tx + " hs=" + u.handshakeSec + " " + shownEndpoint));
                 }
             }
         }, "awg-monitor");
@@ -499,26 +511,25 @@ public class WarpTunnelService extends VpnService {
         // запуск, старый onDestroy не имеет права его убивать
         long mine = myGen;
         myGen = 0;
+        boolean was = running || mine != 0;
         if (mine != 0 && mine == runGen) runGen++;
         running = false;
         WarpRelay r = relay;
         relay = null;
         displayEndpoint = "";
         if (r != null) r.close();
-        int h = handle;
+        final int h = handle;
         handle = -1;
-        synchronized (nativeLock) {
-            try {
-                if (h >= 0) GoBackend.awgTurnOff(h);
-            } catch (Throwable ignored) {
-            }
+        if (h >= 0) {
+            // awgTurnOff может залипнуть на сети — не держим main thread
+            stopExec.execute(() -> {
+                synchronized (nativeLock) {
+                    try { GoBackend.awgTurnOff(h); } catch (Throwable ignored) { }
+                }
+            });
         }
-        try {
-            if (tun != null) tun.close();
-        } catch (Throwable ignored) {
-        }
-        tun = null;
-        broadcast("статус: отключено");
+        // сам TUN отдаётся awgTurnOn и закрывается внутри awgTurnOff — отдельно не трогаем
+        if (was) broadcast("статус: отключено");
     }
 
     @Override
@@ -564,13 +575,11 @@ public class WarpTunnelService extends VpnService {
             }
             try {
                 java.net.InetAddress pick = null;
-                for (java.net.InetAddress a : java.net.InetAddress.getAllByName(host)) {
+                java.net.InetAddress[] all = java.net.InetAddress.getAllByName(host);
+                for (java.net.InetAddress a : all) {
                     if (a instanceof java.net.Inet4Address) { pick = a; break; }
                 }
-                if (pick == null) {
-                    java.net.InetAddress[] all = java.net.InetAddress.getAllByName(host);
-                    if (all.length > 0) pick = all[0];
-                }
+                if (pick == null && all.length > 0) pick = all[0];
                 if (pick != null) {
                     String ip = pick.getHostAddress();
                     String out = ip.contains(":") ? "[" + ip + "]" : ip;

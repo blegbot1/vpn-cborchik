@@ -114,6 +114,7 @@ public class MainActivity extends Activity {
     private ImageView outerCircle;
     private ImageView middleCircle;
     private ImageView powerIcon;
+    private ImageView powerHalo;
     private OrbitRingView orbitRing;
     private NeonEdgeView neonEdge;
     private ConnectRingView connectRing;
@@ -124,6 +125,7 @@ public class MainActivity extends Activity {
     private ValueAnimator ringPulse;
     private ValueAnimator statusPulse;
     private ValueAnimator brandGlow;
+    private ValueAnimator idlePulse;
     private boolean ambientRunning;
 
     /* servers screen */
@@ -279,6 +281,7 @@ public class MainActivity extends Activity {
         outerCircle = findViewById(R.id.outer_circle_background);
         middleCircle = findViewById(R.id.middle_circle_background);
         powerIcon = findViewById(R.id.power_icon);
+        powerHalo = findViewById(R.id.power_halo);
         orbitRing = findViewById(R.id.orbit_ring);
         neonEdge = findViewById(R.id.neon_edge);
         connectRing = findViewById(R.id.connect_ring);
@@ -314,6 +317,11 @@ public class MainActivity extends Activity {
 
         btnSubs = findViewById(R.id.btn_subs);
         subsStatus = findViewById(R.id.subs_status);
+
+        View logCopy = findViewById(R.id.btn_log_copy);
+        if (logCopy != null) logCopy.setOnClickListener(v -> copyLog());
+        View logClear = findViewById(R.id.btn_log_clear);
+        if (logClear != null) logClear.setOnClickListener(v -> clearLog());
 
         screens = new LinearLayout[]{
                 findViewById(R.id.screen_vpn),
@@ -419,6 +427,9 @@ public class MainActivity extends Activity {
 
     private void showTab(int tab) {
         currentTab = tab;
+        // гало дышит только на активной вкладке VPN; скрытые экраны не анимируем
+        if (tab == TAB_VPN) startIdlePulse();
+        else stopIdlePulse();
         for (int i = 0; i < screens.length; i++) {
             screens[i].setVisibility(i == tab ? View.VISIBLE : View.GONE);
             navItems[i].setBackgroundResource(i == tab ? R.drawable.mode_tile_bg : R.drawable.bottom_nav_item_bg_land);
@@ -468,6 +479,36 @@ public class MainActivity extends Activity {
                 float f = (float) a.getAnimatedValue();
                 if (statusText != null) statusText.setAlpha(0.6f + 0.4f * (1f - f));
             });
+        }
+        if (idlePulse == null) {
+            // «дыхание» неонового гало под кнопкой: анимация только трансформаций,
+            // ничего не аллоцирует в кадре и глохнет вместе с экраном
+            idlePulse = ValueAnimator.ofFloat(0f, 1f);
+            idlePulse.setDuration(2400L);
+            idlePulse.setRepeatCount(ValueAnimator.INFINITE);
+            idlePulse.setRepeatMode(ValueAnimator.REVERSE);
+            idlePulse.setInterpolator(new AccelerateDecelerateInterpolator());
+            idlePulse.addUpdateListener(a -> {
+                if (powerHalo == null) return;
+                float f = (float) a.getAnimatedValue();
+                powerHalo.setAlpha(0.26f + 0.52f * f);
+                float s = 0.94f + 0.12f * f;
+                powerHalo.setScaleX(s);
+                powerHalo.setScaleY(s);
+            });
+        }
+    }
+
+    private void startIdlePulse() {
+        if (idlePulse != null && !idlePulse.isStarted()) idlePulse.start();
+    }
+
+    private void stopIdlePulse() {
+        if (idlePulse != null) idlePulse.cancel();
+        if (powerHalo != null) {
+            powerHalo.setAlpha(0.55f);
+            powerHalo.setScaleX(1f);
+            powerHalo.setScaleY(1f);
         }
     }
 
@@ -822,6 +863,14 @@ public class MainActivity extends Activity {
 
             row.setOnClickListener(v -> selectExtra(index));
             extraServerContainer.addView(row);
+            // лёгкий стаггер на первых строках: список «оживает», но без нагрузки на 5000 строк
+            if (i < 12) {
+                row.setAlpha(0f);
+                row.setTranslationX(dp(16));
+                row.animate().alpha(1f).translationX(0f)
+                        .setStartDelay(28L * i).setDuration(240)
+                        .setInterpolator(new AccelerateDecelerateInterpolator()).start();
+            }
 
             View divider = new View(this);
             LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(
@@ -926,46 +975,51 @@ public class MainActivity extends Activity {
                     new java.util.concurrent.atomic.AtomicInteger();
             final java.util.concurrent.atomic.AtomicInteger ok =
                     new java.util.concurrent.atomic.AtomicInteger();
-            final java.util.concurrent.atomic.AtomicInteger shown =
-                    new java.util.concurrent.atomic.AtomicInteger();
+            final int threads = Math.min(32, Math.max(2, total));
             java.util.concurrent.ExecutorService pool =
-                    java.util.concurrent.Executors.newFixedThreadPool(Math.min(32, Math.max(2, total)));
-            for (final ConfigItem item : snapshot) {
-                pool.submit(() -> {
-                    String[] hp = hostPort(item);
-                    long ms = -1;
-                    if (!hp[0].isEmpty()) {
-                        int port = 443;
-                        try {
-                            if (!hp[1].isEmpty()) port = Integer.parseInt(hp[1]);
-                        } catch (Exception ignored) {
+                    java.util.concurrent.Executors.newFixedThreadPool(threads);
+            try {
+                for (final ConfigItem item : snapshot) {
+                    pool.submit(() -> {
+                        String[] hp = hostPort(item);
+                        long ms = -1;
+                        if (!hp[0].isEmpty()) {
+                            int port = 443;
+                            try {
+                                if (!hp[1].isEmpty()) port = Integer.parseInt(hp[1]);
+                            } catch (Exception ignored) {
+                            }
+                            ms = Stats.pingTcp(hp[0], port, 1200);
                         }
-                        ms = Stats.pingTcp(hp[0], port, 1200);
-                    }
-                    if (ms >= 0) ok.incrementAndGet();
-                    extraPings.put(item.raw, ms);
-                    final int n = done.incrementAndGet();
-                    // UI трогаем только для видимых строк и редкого прогресса,
-                    // иначе 5000 сообщений в main looper = фризы
-                    final boolean onScreen = visible.contains(item.raw);
-                    if (onScreen || n == total) {
-                        final long result = ms;
-                        runOnUiThread(() -> {
-                            if (onScreen) stylePing(extraPingViews.get(item.raw), result);
-                            if (extraPingStatus != null && (onScreen || n == total)) {
-                                int s = shown.incrementAndGet();
-                                if (s % 20 == 0 || n == total) {
+                        if (ms >= 0) ok.incrementAndGet();
+                        extraPings.put(item.raw, ms);
+                        final int n = done.incrementAndGet();
+                        // UI трогаем только для видимых строк и редкого прогресса,
+                        // иначе 5000 сообщений в main looper = фризы
+                        final boolean onScreen = visible.contains(item.raw);
+                        if (onScreen || n % 25 == 0 || n == total) {
+                            final long result = ms;
+                            runOnUiThread(() -> {
+                                if (onScreen) stylePing(extraPingViews.get(item.raw), result);
+                                if (extraPingStatus != null && (n % 25 == 0 || n == total)) {
                                     extraPingStatus.setText("проверка пинга: " + n + "/" + total);
                                 }
-                            }
-                        });
-                    }
-                });
+                            });
+                        }
+                    });
+                }
+            } finally {
+                pool.shutdown();
             }
-            pool.shutdown();
+            // каждый pingTcp ограничен 1.2с; ждём по худшему случаю, потом рубим хвост,
+            // иначе после таймаута pinging=false при живом пуле → второй пинг поверх первого
+            long waitMs = ((long) (total / threads) + 2L) * 1500L + 5000L;
             try {
-                pool.awaitTermination(120, java.util.concurrent.TimeUnit.SECONDS);
-            } catch (InterruptedException ignored) {
+                if (!pool.awaitTermination(waitMs, java.util.concurrent.TimeUnit.MILLISECONDS)) {
+                    pool.shutdownNow();
+                }
+            } catch (InterruptedException e) {
+                pool.shutdownNow();
             }
             final int answered = ok.get();
             runOnUiThread(() -> {
@@ -976,6 +1030,12 @@ public class MainActivity extends Activity {
                 }
             });
         }, "extra-ping").start();
+    }
+
+    /** пинг всех серверов при подключении (в фоне, не блокирует установку туннеля) */
+    private void pingAllOnConnect() {
+        if (pinging || items.isEmpty()) return;
+        pingExtraServers();
     }
 
     private static String itemProtocol(ConfigItem item) {
@@ -1311,12 +1371,18 @@ public class MainActivity extends Activity {
     }
 
     private String readUriText(android.net.Uri uri) throws Exception {
+        final int max = 8 * 1024 * 1024;
         try (InputStream in = getContentResolver().openInputStream(uri)) {
             if (in == null) throw new IllegalStateException("пустой файл");
             ByteArrayOutputStream bos = new ByteArrayOutputStream();
             byte[] buf = new byte[8192];
             int n;
-            while ((n = in.read(buf)) > 0) bos.write(buf, 0, n);
+            int total = 0;
+            while ((n = in.read(buf)) > 0) {
+                total += n;
+                if (total > max) throw new IllegalStateException("файл больше 8 МБ");
+                bos.write(buf, 0, n);
+            }
             return new String(bos.toByteArray(), StandardCharsets.UTF_8);
         }
     }
@@ -1607,6 +1673,7 @@ public class MainActivity extends Activity {
         lastDetail = "";
         lastNode = "";
         refreshStatus();
+        pingAllOnConnect();
     }
 
     private void connectWarp(String raw) {
@@ -1638,6 +1705,7 @@ public class MainActivity extends Activity {
         lastNode = "";
         showTab(TAB_VPN);
         refreshStatus();
+        pingAllOnConnect();
     }
 
     private boolean ensureVpnPermission() {
@@ -1696,13 +1764,17 @@ public class MainActivity extends Activity {
         }
     }
 
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        // singleTop: шар в уже открытое приложение раньше молча терялся
+        setIntent(intent);
+        handleIntent(intent);
+    }
+
     private void stopAll() {
-        Intent w = new Intent(this, WarpTunnelService.class);
-        w.setAction(WarpTunnelService.ACTION_STOP);
-        startService(w);
-        Intent e = new Intent(this, EngineVpnService.class);
-        e.setAction(EngineVpnService.ACTION_STOP);
-        startService(e);
+        // просто останавливаем сервисы: startService(ACTION_STOP) перед этим
+        // заново поднимал их, плодил worker'ы и FGS-возню
         stopService(new Intent(this, WarpTunnelService.class));
         stopService(new Intent(this, EngineVpnService.class));
         WarpTunnelService.markStopped();
@@ -1891,12 +1963,18 @@ public class MainActivity extends Activity {
                 toast("не понял конфиг");
                 return;
             }
-            items.addAll(got);
-            selected = items.size() - got.size();
+            // не плодим дубли: иначе строки/пинг в списке перетирают друг друга
+            int added = appendConfigs(got);
+            if (added == 0) {
+                toast("такой конфиг уже есть");
+                input.setText("");
+                return;
+            }
+            selected = items.size() - 1;
             Store.save(this, items);
             rebuildExtraServers();
             input.setText("");
-            appendLog("добавлено: " + got.size());
+            appendLog("добавлено: " + added);
             refreshStatus();
         } catch (Throwable t) {
             toast("не понял конфиг: " + t.getMessage());
@@ -2071,10 +2149,30 @@ public class MainActivity extends Activity {
     }
 
     private void appendLog(String msg) {
-        String cur = log.getText().toString();
+        AppLog.i("CPLite/UI", msg);
+        String cur = log == null ? "" : log.getText().toString();
         String next = msg + "\n" + cur;
         if (next.length() > 4000) next = next.substring(0, 4000);
-        log.setText(next);
+        if (log != null) log.setText(next);
+    }
+
+    /** копирует файловый лог в буфер — можно отдать без adb */
+    private void copyLog() {
+        String t = AppLog.tail(120000);
+        if (t.isEmpty() && log != null) t = log.getText().toString();
+        if (t == null || t.isEmpty()) {
+            toast("лог пуст");
+            return;
+        }
+        ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+        if (cm != null) cm.setPrimaryClip(ClipData.newPlainText("vpn-cborchik log", t));
+        toast("лог скопирован (" + t.length() + " симв.)");
+    }
+
+    private void clearLog() {
+        AppLog.clear();
+        if (log != null) log.setText("");
+        toast("лог очищен");
     }
 
     private void toast(String s) {
@@ -2098,7 +2196,12 @@ public class MainActivity extends Activity {
     protected void onResume() {
         super.onResume();
         if (brandGlow != null && !brandGlow.isStarted()) brandGlow.start();
+        if (currentTab == TAB_VPN) startIdlePulse();
+        // тикер сессии не должен крутиться в фоне: только на экране
+        ui.removeCallbacks(sessionTicker);
+        ui.postDelayed(sessionTicker, 1000L);
         refreshStatus();
+        AppLog.i("CPLite/UI", "resumed");
     }
 
     @Override
@@ -2106,11 +2209,13 @@ public class MainActivity extends Activity {
         if (ringPulse != null) ringPulse.cancel();
         if (statusPulse != null) statusPulse.cancel();
         if (brandGlow != null) brandGlow.cancel();
+        stopIdlePulse();
         if (orbitRing != null) orbitRing.setActive(false);
         if (neonEdge != null) neonEdge.setActive(false);
         if (connectRing != null) connectRing.setState(ConnectRingView.IDLE);
         ambientRunning = false;
         resetAmbientViews();
+        ui.removeCallbacks(sessionTicker);
         super.onPause();
     }
 
@@ -2123,6 +2228,7 @@ public class MainActivity extends Activity {
         if (ringPulse != null) ringPulse.cancel();
         if (statusPulse != null) statusPulse.cancel();
         if (brandGlow != null) brandGlow.cancel();
+        if (idlePulse != null) idlePulse.cancel();
         ui.removeCallbacks(sessionTicker);
         super.onDestroy();
     }

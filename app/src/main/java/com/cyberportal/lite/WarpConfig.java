@@ -45,7 +45,11 @@ public final class WarpConfig {
                 if (key.equals("address")) addAll(c.addresses, val);
                 else if (key.equals("dns")) addAll(c.dns, val);
                 else if (key.equals("mtu")) {
-                    try { c.mtu = Integer.parseInt(val); } catch (Exception ignored) { }
+                    try {
+                        int m = Integer.parseInt(val.trim());
+                        // вне разумных границ TUN не поднимется или будет резать пакеты
+                        if (m >= 576 && m <= 9000) c.mtu = m;
+                    } catch (Exception ignored) { }
                 }
             } else if (section.startsWith("[peer")) {
                 if (key.equals("allowedips")) addAll(c.allowedIps, val);

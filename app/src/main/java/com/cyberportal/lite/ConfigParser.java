@@ -464,13 +464,26 @@ public final class ConfigParser {
         return out;
     }
 
+    /** предел ответа подписки: защита от OOM на жирном/битом URL */
+    private static final int MAX_FETCH = 8 * 1024 * 1024;
+
     /** fetch subscription (base64 or plain list of share links) */
     public static String httpGet(String url) throws Exception {
-        java.net.HttpURLConnection c =
-                (java.net.HttpURLConnection) new java.net.URL(url).openConnection();
+        java.net.URL u = new java.net.URL(url);
+        // только http/https: file:/jar:/ftp: раньше валили приложение ClassCastException
+        String proto = u.getProtocol() == null ? "" : u.getProtocol().toLowerCase(Locale.ROOT);
+        if (!proto.equals("http") && !proto.equals("https")) {
+            throw new IllegalArgumentException("поддерживаются только http/https");
+        }
+        java.net.URLConnection raw = u.openConnection();
+        if (!(raw instanceof java.net.HttpURLConnection)) {
+            throw new IllegalArgumentException("не http-соединение");
+        }
+        java.net.HttpURLConnection c = (java.net.HttpURLConnection) raw;
         c.setConnectTimeout(20000);
         c.setReadTimeout(25000);
-        c.setRequestProperty("User-Agent", "CyberPortalLite/1.0");
+        c.setInstanceFollowRedirects(true);
+        c.setRequestProperty("User-Agent", "vpn-cborchik/1.0");
         try {
             int code = c.getResponseCode();
             if (code < 200 || code >= 300) {
@@ -486,7 +499,12 @@ public final class ConfigParser {
         java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream();
         byte[] buf = new byte[8192];
         int n;
-        while ((n = in.read(buf)) > 0) bos.write(buf, 0, n);
+        int total = 0;
+        while ((n = in.read(buf)) > 0) {
+            total += n;
+            if (total > MAX_FETCH) throw new IllegalStateException("ответ больше " + (MAX_FETCH / 1024 / 1024) + " МБ");
+            bos.write(buf, 0, n);
+        }
         in.close();
         return new String(bos.toByteArray(), StandardCharsets.UTF_8);
     }
