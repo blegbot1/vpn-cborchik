@@ -125,10 +125,15 @@ public final class AppLog {
             byte[] tail = new byte[(int) keep];
             raf.seek(raf.length() - keep);
             raf.readFully(tail);
+            // начинаем с целой строки: иначе первая строка обрезана посреди
+            // байта UTF-8 и лог-ридер видит битый символ
+            int start = 0;
+            while (start < tail.length && tail[start] != '\n') start++;
+            if (start < tail.length) start++;
             raf.setLength(0);
             raf.seek(0);
             raf.write("--- log trimmed ---\n".getBytes(StandardCharsets.UTF_8));
-            raf.write(tail);
+            raf.write(tail, start, tail.length - start);
         } catch (Throwable ignored) {
         }
     }

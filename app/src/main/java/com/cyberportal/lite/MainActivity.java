@@ -187,6 +187,8 @@ public class MainActivity extends Activity {
     private volatile long engineBeat = 0;
     private volatile long warpBeat = 0;
     private static final long BEAT_TTL = 12000L;
+    /** после явного стопа гасим запоздавшие broadcast'ы старой сессии. */
+    private long ignoreBroadcastsUntil = 0;
     /** один автоматический откат на автовыбор после ошибки конкретного сервера */
     private boolean fallbackTried = false;
 
@@ -321,7 +323,14 @@ public class MainActivity extends Activity {
         @Override
         public void onReceive(Context context, Intent intent) {
             if (intent == null) return;
+            if (SystemClock.elapsedRealtime() < ignoreBroadcastsUntil) return;
             if (ACTION_STATS.equals(intent.getAction())) {
+                // статистика чужого (только что погашенного) сервиса не должна
+                // оживлять его в UI при переключении WARP <-> движок
+                String statsSrc = intent.getStringExtra(EXTRA_SRC);
+                if (!activeSrc.isEmpty() && statsSrc != null && !statsSrc.equals(activeSrc)) {
+                    return;
+                }
                 statRx = intent.getLongExtra(EXTRA_RX, -1);
                 statTx = intent.getLongExtra(EXTRA_TX, -1);
                 statPing = intent.getLongExtra(EXTRA_PING, -1);
@@ -337,6 +346,10 @@ public class MainActivity extends Activity {
                     engineUp = true;
                     engineBeat = beat;
                 }
+                // свежая статистика = туннель реально работает; снимаем «подключение»,
+                // даже если сам broadcast «подключено» был подавлен после стопа
+                connecting = false;
+                connectStartedAt = 0;
                 if (statRx > peakRx) peakRx = statRx;
                 if (statTx > peakTx) peakTx = statTx;
                 lastHandshake = intent.getLongExtra(EXTRA_HS, lastHandshake);
@@ -2001,7 +2014,11 @@ public class MainActivity extends Activity {
         Intent i = new Intent(this, EngineVpnService.class);
         i.setAction(EngineVpnService.ACTION_START);
         i.putExtra(EngineVpnService.EXTRA_SELECTION, pendingSelection);
-        startFg(i);
+        if (!startFg(i)) {
+            toast("система не дала запустить VPN");
+            stopAll();
+            return;
+        }
         connecting = true;
         connectStartedAt = SystemClock.elapsedRealtime();
         warpMode = false;
@@ -2031,7 +2048,11 @@ public class MainActivity extends Activity {
         Intent i = new Intent(this, WarpTunnelService.class);
         i.setAction(WarpTunnelService.ACTION_START);
         i.putExtra(WarpTunnelService.EXTRA_RAW, pendingRaw);
-        startFg(i);
+        if (!startFg(i)) {
+            toast("система не дала запустить VPN");
+            stopAll();
+            return;
+        }
         connecting = true;
         connectStartedAt = SystemClock.elapsedRealtime();
         warpMode = true;
@@ -2126,6 +2147,7 @@ public class MainActivity extends Activity {
         // продолжает приходить — UI снова показывает «Подключено». Настоящая
         // остановка — явный ACTION_STOP внутри сервиса.
         activeSrc = "";
+        ignoreBroadcastsUntil = SystemClock.elapsedRealtime() + 500L;
         // шлём ACTION_STOP всегда, не полагаясь на свежесть статистики:
         // после перезапуска процесса beat ещё не пришёл, а туннель уже живой —
         // иначе stopService не закрывает bind'нутый VpnService
@@ -2573,11 +2595,19 @@ public class MainActivity extends Activity {
         return Math.round(getResources().getDisplayMetrics().density * v);
     }
 
-    private void startFg(Intent i) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            startForegroundService(i);
-        } else {
-            startService(i);
+    private boolean startFg(Intent i) {
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                startForegroundService(i);
+            } else {
+                startService(i);
+            }
+            return true;
+        } catch (Throwable t) {
+            // Android 12+ может запретить старт FGS из фона (замороженный UI,
+            // watchdog): без перехвата это ForegroundServiceStartNotAllowedException
+            AppLog.w("CPLite/UI", "start service failed: " + t);
+            return false;
         }
     }
 

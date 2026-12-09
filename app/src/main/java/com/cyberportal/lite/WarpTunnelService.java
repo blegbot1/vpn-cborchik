@@ -84,7 +84,9 @@ public class WarpTunnelService extends VpnService {
         if (ACTION_STOP.equals(action) || intent == null) {
             stopTunnel();
             try { stopForeground(STOP_FOREGROUND_REMOVE); } catch (Throwable ignored) { }
-            stopSelf();
+            // не stopSelf(): если сразу после стопа пришёл новый старт,
+            // его startId новее и сервис должен остаться жить
+            stopSelf(startId);
             return START_NOT_STICKY;
         }
 
@@ -150,7 +152,7 @@ public class WarpTunnelService extends VpnService {
                 String ini;
                 if (useRelay) {
                     try {
-                        r = WarpRelay.start(this, realHost, parseIntSafe(port, 2408), reserved);
+                        r = WarpRelay.start(this, realHost, parseIntSafe(port, WarpRegistrar.DEFAULT_PORT), reserved);
                         ini = withPort(base, String.valueOf(r.port()));
                     } catch (Throwable e) {
                         AppLog.w(TAG, "relay start failed: " + e);
@@ -442,7 +444,6 @@ public class WarpTunnelService extends VpnService {
      * каждые 5 секунд меряем пинг, обновляем уведомление и UI.
      */
     private void startMonitor(final int h, final long gen) {
-        monitorStop = false;
         Thread t = new Thread(() -> {
             long prevRx = -1;
             long prevTx = -1;
@@ -507,6 +508,7 @@ public class WarpTunnelService extends VpnService {
         i.putExtra(MainActivity.EXTRA_RX_TOTAL, rxTotal);
         i.putExtra(MainActivity.EXTRA_TX_TOTAL, txTotal);
         i.putExtra(MainActivity.EXTRA_HS, hsSec);
+        i.putExtra(MainActivity.EXTRA_SRC, MainActivity.SRC_WARP);
         if (endpoint != null && !endpoint.isEmpty()) {
             i.putExtra(MainActivity.EXTRA_PEER, endpoint);
         }

@@ -121,6 +121,10 @@ public class EngineVpnService extends VpnService {
         }
         if (ACTION_STOP.equals(action) || intent == null) {
             final int g = runGen;
+            // инвалидируем текущую сессию: worker, который сейчас ждёт join
+            // старого потока, иначе после join сбросит stop-флаг и подключится
+            // вопреки нажатому «стоп» (UI уже показывает «отключено»)
+            runGen++;
             boolean was = running;
             markStopFlags();
             // tun закрываем сразу: releaseNatives может застрять на nativeLock,
@@ -129,7 +133,9 @@ public class EngineVpnService extends VpnService {
             stopExec.execute(() -> releaseNatives(g));
             try { stopForeground(STOP_FOREGROUND_REMOVE); } catch (Throwable ignored) { }
             if (was) broadcast("статус: отключено");
-            stopSelf();
+            // stopSelf(startId), а не stopSelf(): если сразу после стопа пришёл
+            // новый старт, его startId новее и сервис не должен умереть
+            stopSelf(startId);
             return START_NOT_STICKY;
         }
 
@@ -414,6 +420,7 @@ public class EngineVpnService extends VpnService {
         i.putExtra(MainActivity.EXTRA_PING, ping);
         i.putExtra(MainActivity.EXTRA_RX_TOTAL, rxTotal);
         i.putExtra(MainActivity.EXTRA_TX_TOTAL, txTotal);
+        i.putExtra(MainActivity.EXTRA_SRC, MainActivity.SRC_ENGINE);
         sendBroadcast(i);
     }
 
@@ -457,6 +464,7 @@ public class EngineVpnService extends VpnService {
     @Override
     public void onRevoke() {
         final int g = runGen;
+        runGen++; // отозванный туннель не должен «дооживать» из worker'а
         markStopFlags();
         closeTun(tun);
         stopExec.execute(() -> releaseNatives(g));
