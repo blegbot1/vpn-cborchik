@@ -107,7 +107,12 @@ final class WarpRelay {
                 local.receive(p);
                 // слушаем только loopback: иначе локальный UDP могли подсунуть
                 if (!p.getAddress().isLoopbackAddress()) continue;
-                client = p.getSocketAddress();
+                // клиент (движок) фиксируется на первом отправителе: иначе любое
+                // локальное приложение могло перехватить нисходящий поток,
+                // послав пакет на этот порт
+                SocketAddress from = p.getSocketAddress();
+                if (client == null) client = from;
+                else if (!client.equals(from)) continue;
                 int n = p.getLength();
                 if (n >= 4 && buf[0] >= 1 && buf[0] <= 4) {
                     buf[1] = r0;

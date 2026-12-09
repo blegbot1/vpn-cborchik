@@ -219,11 +219,13 @@ public class WarpTunnelService extends VpnService {
         lastNetRestart = now;
         final String raw = getSharedPreferences(PREFS, MODE_PRIVATE).getString(KEY_RAW, null);
         if (raw == null || raw.trim().isEmpty()) return;
+        // запоминаем поколение: если за 2.5 с пользователь переключил конфиг или
+        // нажал «стоп», отложенный реконнект не должен откатывать его назад
+        final long gen = runGen;
         AppLog.i(TAG, "смена сети — переподключаюсь");
         new Thread(() -> {
             try { Thread.sleep(2500); } catch (InterruptedException ignored) { }
-            // за это время могли нажать «стоп» или переключить сервер
-            if (running) restartTunnel(raw);
+            if (running && gen == runGen) restartTunnel(raw);
         }, "awg-net").start();
     }
 
@@ -265,6 +267,7 @@ public class WarpTunnelService extends VpnService {
                 }
 
                 WarpRelay r = null;
+                try {
                 String ini;
                 if (useRelay) {
                     try {
@@ -365,6 +368,12 @@ public class WarpTunnelService extends VpnService {
                 }
                 if (r != null) r.close();
                 if (gen != runGen || monitorStop) throw new IllegalStateException("остановлено");
+                } catch (Throwable e) {
+                    // оборвались до публикации relay в поле — закрываем сами,
+                    // иначе каждый неудачный establish оставляет UDP-сокет и 2 потока
+                    if (r != null) r.close();
+                    throw e;
+                }
             }
 
             if (good < 0) throw new IllegalStateException(lastErr);
@@ -619,6 +628,8 @@ public class WarpTunnelService extends VpnService {
             long prevAt = 0;
             long hsSeen = -1;
             long hsAt = System.currentTimeMillis();
+            long hsRx = -1;
+            long hsTx = -1;
             int tick = 0;
             while (!monitorStop && running && handle == h && gen == runGen) {
                 try { Thread.sleep(1000); } catch (InterruptedException e) { return; }
@@ -640,10 +651,15 @@ public class WarpTunnelService extends VpnService {
                 if (u.handshakeSec != hsSeen) {
                     hsSeen = u.handshakeSec;
                     hsAt = now;
+                    hsRx = u.rx;
+                    hsTx = u.tx;
                 }
-                // handshake обязан обновляться (rekey ~2 мин). Тишина дольше
-                // 3.5 мин — сервер/сеть умерли, сами поднимаем туннель заново.
-                if (u.handshakeSec > 0 && now - hsAt > HANDSHAKE_STALE_MS) {
+                // handshake обязан обновляться (rekey ~2 мин), но только когда есть
+                // трафик: на простое WireGuard не пересогласовывает ключи, и старый
+                // handshake — норма. Поэтому рестарт лишь если байты текут, а
+                // handshake замер >3.5 мин (сервер/сеть умерли).
+                boolean traffic = hsRx >= 0 && (u.rx > hsRx || u.tx > hsTx);
+                if (u.handshakeSec > 0 && traffic && now - hsAt > HANDSHAKE_STALE_MS) {
                     AppLog.w(TAG, "handshake " + ((now - hsAt) / 1000)
                             + " с не обновлялся — перезапуск");
                     broadcast("статус: переподключение...");

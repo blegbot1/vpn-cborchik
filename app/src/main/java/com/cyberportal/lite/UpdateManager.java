@@ -2,6 +2,8 @@ package com.cyberportal.lite;
 
 import android.content.Context;
 import android.content.Intent;
+import android.content.SharedPreferences;
+import android.net.ConnectivityManager;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Handler;
@@ -30,6 +32,7 @@ public final class UpdateManager {
             "https://api.github.com/repos/blegbot1/vpn-cborchik/releases/latest";
     private static final String PREFS = "cyberportal_lite";
     private static final String KEY_LAST = "update_last_check";
+    private static final String KEY_CACHED = "update_cached_tag";
     /** авто-проверка не чаще раза в 6 часов. */
     private static final long AUTO_EVERY_MS = 6L * 60L * 60L * 1000L;
     /** меньше этого — точно не apk, а страница ошибки. */
@@ -102,13 +105,43 @@ public final class UpdateManager {
         Intent i = new Intent(Intent.ACTION_VIEW);
         i.setDataAndType(apkUri(ctx), "application/vnd.android.package-archive");
         i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_GRANT_READ_URI_PERMISSION);
+        // на некоторых прошивках (Realme и т.п.) apk-интент открывает chooser
+        // «чем открыть», где первым висит случайное приложение. Явно целимся
+        // в системный установщик, если он сам объявил этот mime.
+        Intent explicit = pickInstaller(ctx, i);
         try {
-            ctx.startActivity(i);
+            ctx.startActivity(explicit != null ? explicit : i);
             return true;
         } catch (Throwable t) {
             AppLog.e(TAG, "установка", t);
             return false;
         }
+    }
+
+    private static Intent pickInstaller(Context ctx, Intent base) {
+        try {
+            android.content.pm.PackageManager pm = ctx.getPackageManager();
+            java.util.List<android.content.pm.ResolveInfo> list =
+                    pm.queryIntentActivities(base, 0);
+            for (android.content.pm.ResolveInfo ri : list) {
+                android.content.pm.ActivityInfo ai = ri.activityInfo;
+                if (ai == null || ai.packageName == null) continue;
+                String pkg = ai.packageName.toLowerCase(java.util.Locale.ROOT);
+                boolean sys = ai.applicationInfo != null
+                        && (ai.applicationInfo.flags
+                        & android.content.pm.ApplicationInfo.FLAG_SYSTEM) != 0;
+                // только системный установщик: сторонний apk с похожим именем
+                // пакета не должен перехватывать кнопку «установить»
+                if (sys && (pkg.contains("packageinstaller") || pkg.contains("package_installer"))) {
+                    Intent out = new Intent(base);
+                    out.setComponent(new android.content.ComponentName(ai.packageName, ai.name));
+                    return out;
+                }
+            }
+        } catch (Throwable t) {
+            AppLog.w(TAG, "выбор установщика: " + t);
+        }
+        return null;
     }
 
     private static Result doCheck(Context ctx, boolean manual) throws Exception {
@@ -151,16 +184,35 @@ public final class UpdateManager {
 
         r.version = tag;
         r.update = true;
+        File dst = apkFile(ctx);
+        SharedPreferences sp = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+        // уже скачан этот же релиз (например, юзер не дал установку с первого
+        // раза) — не тянем 80 МБ заново
+        if (dst.exists() && dst.length() >= MIN_APK && tag.equals(sp.getString(KEY_CACHED, ""))) {
+            r.ready = true;
+            r.status = "обновление: " + tag + " скачано";
+            markChecked(ctx, now);
+            return r;
+        }
+        // авто-проверка не качает apk по мобильной сети: только сообщаем
+        if (!manual && isMetered(ctx)) {
+            r.status = "обновление: доступно " + tag + " (скачаю по wi-fi)";
+            return r;
+        }
         r.status = "обновление: качаю " + tag
                 + (size > 0 ? " (" + (size / 1024 / 1024) + " МБ)" : "");
         AppLog.i(TAG, "качаю " + tag + " " + url);
-        File dst = apkFile(ctx);
         download(url, dst);
         long len = dst.length();
         if (len < MIN_APK) {
             dst.delete();
             throw new IOException("файл не похож на apk: " + len + " байт");
         }
+        if (!verifyApk(ctx, dst)) {
+            dst.delete();
+            throw new IOException("apk не нашего пакета или подписи — отказ");
+        }
+        sp.edit().putString(KEY_CACHED, tag).apply();
         r.ready = true;
         r.status = "обновление: " + tag + " скачано";
         markChecked(ctx, now);
@@ -171,6 +223,42 @@ public final class UpdateManager {
     private static void markChecked(Context ctx, long now) {
         ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
                 .edit().putLong(KEY_LAST, now).apply();
+    }
+
+    /** apk должен быть нашим пакетом и той же подписью, иначе — подмена. */
+    private static boolean verifyApk(Context ctx, File apk) {
+        try {
+            android.content.pm.PackageManager pm = ctx.getPackageManager();
+            android.content.pm.PackageInfo mine = pm.getPackageInfo(ctx.getPackageName(),
+                    android.content.pm.PackageManager.GET_SIGNATURES);
+            android.content.pm.PackageInfo info = pm.getPackageArchiveInfo(
+                    apk.getAbsolutePath(), android.content.pm.PackageManager.GET_SIGNATURES);
+            if (info == null || info.signatures == null || mine.signatures == null
+                    || mine.signatures.length == 0) {
+                return false;
+            }
+            if (!ctx.getPackageName().equals(info.packageName)) return false;
+            java.util.HashSet<String> want = new java.util.HashSet<>();
+            for (android.content.pm.Signature s : mine.signatures) {
+                if (s != null) want.add(s.toCharsString());
+            }
+            for (android.content.pm.Signature s : info.signatures) {
+                if (s == null || !want.contains(s.toCharsString())) return false;
+            }
+            return true;
+        } catch (Throwable t) {
+            AppLog.w(TAG, "проверка apk: " + t);
+            return false;
+        }
+    }
+
+    private static boolean isMetered(Context ctx) {
+        try {
+            ConnectivityManager cm = ctx.getSystemService(ConnectivityManager.class);
+            return cm != null && cm.isActiveNetworkMetered();
+        } catch (Throwable t) {
+            return false;
+        }
     }
 
     private static JSONObject httpJson(String url) throws Exception {

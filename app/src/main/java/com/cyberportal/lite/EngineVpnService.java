@@ -117,6 +117,10 @@ public class EngineVpnService extends VpnService {
         String action = intent == null ? null : intent.getAction();
         if (ACTION_ABORT.equals(action)) {
             AppLog.w(TAG, "abort: kill engine process");
+            // забываем выбор: после killProcess система не должна поднять
+            // сервис обратно на том же (возможно зависшем) сервере
+            getSharedPreferences(PREFS, MODE_PRIVATE).edit()
+                    .remove(KEY_SELECTION).remove(KEY_TRANSPORT).apply();
             markStopFlags();
             try { stopForeground(STOP_FOREGROUND_REMOVE); } catch (Throwable ignored) { }
             stopSelf();
