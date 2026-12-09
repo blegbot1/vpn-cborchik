@@ -549,6 +549,7 @@ public class MainActivity extends Activity {
         View btnUpdate = findViewById(R.id.btn_update);
         if (btnUpdate != null) btnUpdate.setOnClickListener(v -> checkUpdates(true));
         // авто-проверка релиза на GitHub: раз в 6 часов, тихо
+        UpdateManager.dropStaleCache(this);
         ui.postDelayed(() -> checkUpdates(false), 7000L);
 
         screens = new LinearLayout[]{

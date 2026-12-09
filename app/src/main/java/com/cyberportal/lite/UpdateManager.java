@@ -78,6 +78,25 @@ public final class UpdateManager {
         }, "update-check").start();
     }
 
+    /**
+     * Убирает скачанный apk, если он уже не новее установленной версии:
+     * после успешного обновления кэш на 80 МБ больше не нужен.
+     * Не трогаем файл, если юзер отложил установку более новой версии.
+     */
+    public static void dropStaleCache(Context ctx) {
+        try {
+            SharedPreferences sp = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+            String cached = sp.getString(KEY_CACHED, "");
+            if (cached.isEmpty()) return;
+            if (newer(cached, BuildConfig.VERSION_NAME)) return;
+            clearApk(ctx);
+            sp.edit().remove(KEY_CACHED).apply();
+            AppLog.i(TAG, "кэш обновления " + cached + " больше не нужен — удалил");
+        } catch (Throwable t) {
+            AppLog.w(TAG, "очистка кэша: " + t);
+        }
+    }
+
     public static void clearApk(Context ctx) {
         try {
             File f = apkFile(ctx);
