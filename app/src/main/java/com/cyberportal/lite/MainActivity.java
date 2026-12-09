@@ -93,7 +93,6 @@ public class MainActivity extends Activity {
     private static final int TAB_SETTINGS = 3;
 
     /* servers / configs */
-    private EditText input;
     private TextView log;
     private LinearLayout extraServerContainer;
     private TextView extraPingStatus;
@@ -156,9 +155,6 @@ public class MainActivity extends Activity {
     private String warpCountry = "random";
     private boolean warpMode = false;
 
-    /* subscriptions */
-    private TextView btnSubs;
-    private TextView subsStatus;
     private final Map<String, TextView> extraPingViews = new LinkedHashMap<>();
     private final Map<String, LinearLayout> extraRows = new LinkedHashMap<>();
     private final Map<String, String> countryCache = new HashMap<>();
@@ -488,7 +484,6 @@ public class MainActivity extends Activity {
             requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, 90);
         }
 
-        input = findViewById(R.id.input);
         log = findViewById(R.id.log);
         extraServerContainer = findViewById(R.id.extra_server_container);
         extraPingStatus = findViewById(R.id.extra_ping_status);
@@ -536,9 +531,6 @@ public class MainActivity extends Activity {
         warpListContainer = findViewById(R.id.warp_list_container);
         warpCountryRow = findViewById(R.id.warp_country_row);
 
-        btnSubs = findViewById(R.id.btn_subs);
-        subsStatus = findViewById(R.id.subs_status);
-
         View logCopy = findViewById(R.id.btn_log_copy);
         if (logCopy != null) logCopy.setOnClickListener(v -> copyLog());
         View logClear = findViewById(R.id.btn_log_clear);
@@ -560,20 +552,6 @@ public class MainActivity extends Activity {
         selection = getSharedPreferences(PREFS, MODE_PRIVATE).getString("server_selection", "auto");
         generatedWarpRaw = getSharedPreferences(PREFS, MODE_PRIVATE).getString("warp_raw", null);
 
-        findViewById(R.id.btn_paste).setOnClickListener(v -> {
-            ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
-            if (cm != null && cm.hasPrimaryClip()) {
-                ClipData clip = cm.getPrimaryClip();
-                if (clip != null && clip.getItemCount() > 0) {
-                    CharSequence t = clip.getItemAt(0).coerceToText(this);
-                    input.setText(t);
-                }
-            }
-        });
-
-        findViewById(R.id.btn_add).setOnClickListener(v -> addFromInput());
-        findViewById(R.id.btn_sub).setOnClickListener(v -> subscriptionDialog());
-        findViewById(R.id.btn_delete).setOnClickListener(v -> deleteSelected());
         if (btnPingExtra != null) btnPingExtra.setOnClickListener(v -> pingExtraServers());
 
         findViewById(R.id.vpn_toggle).setOnClickListener(v -> {
@@ -590,7 +568,6 @@ public class MainActivity extends Activity {
 
         setupServers();
         setupWarp();
-        setupSubs();
 
         items.addAll(Store.load(this));
         if (items.isEmpty()) preloadDefaultWarp();
@@ -605,8 +582,6 @@ public class MainActivity extends Activity {
         ui.postDelayed(sessionTicker, 1000L);
         ui.removeCallbacks(watchdog);
         ui.postDelayed(watchdog, WATCHDOG_MS);
-        // подписки проверяются сами, в фоне, после того как UI уже отрисован
-        ui.postDelayed(() -> refreshSubscriptions(false), 2500L);
 
         IntentFilter filter = new IntentFilter(ACTION_STATE);
         filter.addAction(ACTION_STATS);
@@ -616,7 +591,6 @@ public class MainActivity extends Activity {
             registerReceiver(receiver, filter);
         }
 
-        handleIntent(getIntent());
         // заставка — только на холодном старте; при пересоздании активити сразу прячем
         if (savedInstanceState == null) {
             playBootAnimation();
@@ -1067,7 +1041,7 @@ public class MainActivity extends Activity {
         extraPingViews.clear();
         extraRows.clear();
         if (items.isEmpty()) {
-            if (extraPingStatus != null) extraPingStatus.setText("добавь ссылку или конфиг");
+            if (extraPingStatus != null) extraPingStatus.setText("свои конфиги — во вкладке WARP");
             return;
         }
         if (selected < 0) selected = 0;
@@ -1287,7 +1261,19 @@ public class MainActivity extends Activity {
                                 if (!hp[1].isEmpty()) port = Integer.parseInt(hp[1]);
                             } catch (Exception ignored) {
                             }
+                            // WARP endpoint-порт UDP (2408/500/4500/1701) — TCP на него не ответит.
+                            // меряем задержку до хоста по TCP/443 (Cloudflare/любой хост отвечает).
+                            if (ConfigItem.TYPE_WARP.equals(item.type)) {
+                                int epPort = port;
+                                if (epPort == 2408 || epPort == 500 || epPort == 4500 || epPort == 1701 || epPort == 0) {
+                                    port = 443;
+                                }
+                            }
                             ms = Stats.pingTcp(hp[0], port, 1200);
+                            // запасной вариант: если нестандартный порт не ответил, пробуем 443
+                            if (ms < 0 && port != 443) {
+                                ms = Stats.pingTcp(hp[0], 443, 1200);
+                            }
                         }
                         if (ms >= 0) ok.incrementAndGet();
                         extraPings.put(item.raw, ms);
@@ -1577,7 +1563,9 @@ public class MainActivity extends Activity {
         TextView note = new TextView(this);
         note.setText("WARP — anycast: страна влияет только на метку конфига. "
                 + "MTU 1280 — стабильнее, 1360 — быстрее, 1420 — риск фрагментации. "
-                + "keepalive 25 держит NAT открытым; маскировка прячет поток от DPI.");
+                + "keepalive 25 держит NAT открытым. Маскировка = AmneziaWG-обманки "
+                + "(QUIC/TLS-пакеты, рандомный мусор) + перебор портов 443/500/4500/53 "
+                + "и anycast-IP при блоке.");
         note.setTextSize(10);
         note.setTypeface(Typeface.MONOSPACE);
         note.setTextColor(Color.parseColor("#FF7A9098"));
@@ -1585,7 +1573,7 @@ public class MainActivity extends Activity {
 
         addParamRow(box, "MTU", new String[]{"1280", "1360", "1420"},
                 String.valueOf(mtu[0]), v -> mtu[0] = parseIntSafe(v, WarpRegistrar.DEFAULT_MTU));
-        addParamRow(box, "ПОРТ", new String[]{"2408", "500", "1701", "4500"},
+        addParamRow(box, "ПОРТ", new String[]{"443", "500", "4500", "1701", "53", "2408"},
                 String.valueOf(port[0]), v -> port[0] = parseIntSafe(v, WarpRegistrar.DEFAULT_PORT));
         addParamRow(box, "KEEPALIVE (С)", new String[]{"0", "15", "25", "50"},
                 String.valueOf(ka[0]), v -> ka[0] = parseIntSafe(v, WarpRegistrar.DEFAULT_KEEPALIVE));
@@ -2136,9 +2124,7 @@ public class MainActivity extends Activity {
     @Override
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
-        // singleTop: шар в уже открытое приложение раньше молча терялся
         setIntent(intent);
-        handleIntent(intent);
     }
 
     private void stopAll() {
@@ -2336,21 +2322,7 @@ public class MainActivity extends Activity {
         setAmbient(on || busy);
     }
 
-    /* ---------------- конфиги / подписка ---------------- */
-
-    private void handleIntent(Intent intent) {
-        if (intent == null) return;
-        String text = null;
-        if (Intent.ACTION_SEND.equals(intent.getAction())) {
-            text = intent.getStringExtra(Intent.EXTRA_TEXT);
-        } else if (intent.getDataString() != null) {
-            text = intent.getDataString();
-        }
-        if (text == null || text.trim().isEmpty()) return;
-        input.setText(text);
-        showTab(TAB_SETTINGS);
-        addFromInput();
-    }
+    /* ---------------- встроенный WARP ---------------- */
 
     private void preloadDefaultWarp() {
         try {
@@ -2361,198 +2333,6 @@ public class MainActivity extends Activity {
         } catch (Throwable ignored) {
         }
     }
-
-    private void addFromInput() {
-        String raw = input.getText().toString().trim();
-        if (raw.isEmpty()) {
-            toast("вставь конфиг");
-            return;
-        }
-        try {
-            List<ConfigItem> got = ConfigParser.parseMany(raw);
-            if (got.isEmpty()) {
-                toast("не понял конфиг");
-                return;
-            }
-            // не плодим дубли: иначе строки/пинг в списке перетирают друг друга
-            int added = appendConfigs(got);
-            if (added == 0) {
-                toast("такой конфиг уже есть");
-                input.setText("");
-                return;
-            }
-            selected = items.size() - 1;
-            Store.save(this, items);
-            rebuildExtraServers();
-            input.setText("");
-            appendLog("добавлено: " + added);
-            refreshStatus();
-        } catch (Throwable t) {
-            toast("не понял конфиг: " + t.getMessage());
-        }
-    }
-
-    private void deleteSelected() {
-        if (items.isEmpty()) return;
-        int pos = Math.max(0, Math.min(selected, items.size() - 1));
-        items.remove(pos);
-        selected = Math.max(0, pos - 1);
-        Store.save(this, items);
-        rebuildExtraServers();
-        refreshStatus();
-    }
-
-    private void subscriptionDialog() {
-        SharedPreferences sp = getSharedPreferences(PREFS, MODE_PRIVATE);
-        EditText et = new EditText(this);
-        et.setText(sp.getString("sub_url", ""));
-        et.setHint("https://.../sub/TOKEN");
-        et.setTextSize(12);
-        new android.app.AlertDialog.Builder(this)
-                .setTitle("подписка (URL)")
-                .setView(et)
-                .setPositiveButton("загрузить", (d, w) -> loadSub(et.getText().toString().trim()))
-                .setNegativeButton("отмена", null)
-                .show();
-    }
-
-    private void loadSub(String url) {
-        if (url == null || url.trim().isEmpty()) return;
-        rememberSubUrl(url.trim());
-        refreshSubscriptions(true);
-    }
-
-    /* ---------------- подписки (автообновление) ---------------- */
-
-    private void setupSubs() {
-        if (btnSubs != null) btnSubs.setOnClickListener(v -> refreshSubscriptions(true));
-        updateSubsStatus(subUrls().size());
-    }
-
-    private List<String> subUrls() {
-        List<String> out = new ArrayList<>();
-        SharedPreferences sp = getSharedPreferences(PREFS, MODE_PRIVATE);
-        try {
-            String s = sp.getString("sub_urls", "");
-            if (s != null && !s.isEmpty()) {
-                JSONArray a = new JSONArray(s);
-                for (int i = 0; i < a.length(); i++) {
-                    String u = a.optString(i, "").trim();
-                    if (!u.isEmpty() && !out.contains(u)) out.add(u);
-                }
-            }
-        } catch (Exception ignored) {
-        }
-        // миграция старого одиночного URL
-        String legacy = sp.getString("sub_url", "");
-        if (legacy != null) {
-            legacy = legacy.trim();
-            if (!legacy.isEmpty() && !out.contains(legacy)) out.add(legacy);
-        }
-        return out;
-    }
-
-    private void saveSubUrls(List<String> urls) {
-        JSONArray a = new JSONArray();
-        for (String u : urls) a.put(u);
-        getSharedPreferences(PREFS, MODE_PRIVATE).edit().putString("sub_urls", a.toString()).apply();
-    }
-
-    private void rememberSubUrl(String url) {
-        if (url == null || url.trim().isEmpty()) return;
-        List<String> urls = subUrls();
-        if (!urls.contains(url)) {
-            urls.add(url);
-            saveSubUrls(urls);
-        }
-        getSharedPreferences(PREFS, MODE_PRIVATE).edit().putString("sub_url", url).apply();
-        updateSubsStatus(urls.size());
-    }
-
-    private void updateSubsStatus(int n) {
-        if (subsStatus == null) return;
-        if (n <= 0) subsStatus.setText("подписки: нет · добавь кнопкой «ПОДПИСКА»");
-        else subsStatus.setText("подписки: " + n + " · обновляются автоматически");
-    }
-
-    private volatile boolean subsLoading = false;
-    private static final long SUBS_TTL_MS = 15L * 60L * 1000L;
-
-    /**
-     * Проверяет все добавленные подписки в фоне: новые конфиги вливаются без
-     * пересоздания списка, поэтому UI не лагает. Сама вызывается при старте
-     * (не чаще раза в 15 минут) и по кнопке «ОБНОВИТЬ».
-     */
-    private void refreshSubscriptions(boolean manual) {
-        if (subsLoading) {
-            if (manual) toast("подписки уже проверяются");
-            return;
-        }
-        final List<String> urls = subUrls();
-        if (urls.isEmpty()) {
-            updateSubsStatus(0);
-            if (manual) toast("подписок нет — добавь кнопкой «ПОДПИСКА»");
-            return;
-        }
-        long last = getSharedPreferences(PREFS, MODE_PRIVATE).getLong("subs_last_refresh", 0L);
-        if (!manual && System.currentTimeMillis() - last < SUBS_TTL_MS) {
-            updateSubsStatus(urls.size());
-            return;
-        }
-        subsLoading = true;
-        if (subsStatus != null) subsStatus.setText("подписки: проверка " + urls.size() + "...");
-        if (btnSubs != null) btnSubs.setAlpha(0.5f);
-        new Thread(() -> {
-            int added = 0;
-            int failed = 0;
-            for (String url : urls) {
-                try {
-                    String body = ConfigParser.httpGet(url);
-                    List<ConfigItem> got = ConfigParser.parseMany(body);
-                    if (!got.isEmpty()) added += appendConfigs(got);
-                } catch (Throwable t) {
-                    failed++;
-                    android.util.Log.w("CPLite/Subs", "fail " + url + ": " + t);
-                }
-            }
-            final int add = added;
-            final int fail = failed;
-            if (add > 0) Store.save(this, items);
-            getSharedPreferences(PREFS, MODE_PRIVATE).edit()
-                    .putLong("subs_last_refresh", System.currentTimeMillis()).apply();
-            runOnUiThread(() -> {
-                subsLoading = false;
-                if (btnSubs != null) btnSubs.setAlpha(1f);
-                updateSubsStatus(urls.size());
-                if (add > 0) {
-                    rebuildExtraServers();
-                    toast("подписки: +" + add + " конфигов");
-                    refreshStatus();
-                } else if (manual) {
-                    toast(fail > 0 ? "подписки: ошибок " + fail : "подписки: новых конфигов нет");
-                }
-            });
-        }, "subs-auto").start();
-    }
-
-    /** добавляет конфиги без дублей, возвращает сколько реально добавилось */
-    private synchronized int appendConfigs(List<ConfigItem> got) {
-        if (got == null || got.isEmpty()) return 0;
-        java.util.Set<String> have = new java.util.HashSet<>();
-        for (ConfigItem it : items) have.add(it.raw);
-        int added = 0;
-        for (ConfigItem it : got) {
-            if (items.size() >= 5000) break;
-            if (!have.add(it.raw)) continue;
-            items.add(it);
-            added++;
-        }
-        if (added > 0) {
-            countryCache.clear();
-        }
-        return added;
-    }
-
 
     private void selfTest() {
         // нативные пробы из UI небезопасны: движок и hev трогаем только из сервиса

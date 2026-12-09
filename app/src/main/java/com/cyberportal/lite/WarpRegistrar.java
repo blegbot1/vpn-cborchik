@@ -240,35 +240,169 @@ public final class WarpRegistrar {
 
     // ------------------------------------------------------------ AmneziaWG
 
-    private static final String[] AWG_KEYS = {
-            "S1", "S2", "S3", "S4", "Jc", "Jmin", "Jmax", "H1", "H2", "H3", "H4",
-            "I1", "I2", "I3", "I4", "I5"
-    };
+    private static final SecureRandom RNG = new SecureRandom();
 
+    /**
+     * AmneziaWG-обфускация под plain-WireGuard сервер Cloudflare.
+     *
+     * Cloudflare НЕ запускает AmneziaWG, поэтому менять байты самого WireGuard
+     * нельзя: S1..S4 (префиксы handshake) и H1..H4 (типы сообщений) обязаны быть
+     * стандартными, иначе сервер не распарсит пакет. Остаётся то, что сервер
+     * молча игнорирует:
+     *   Jc/Jmin/Jmax — пачка мусорных датаграмм перед handshake;
+     *   I1..I5       — «спец-пакеты» под чужой протокол (QUIC/TLS/DNS/шум).
+     * DPI видит случайный UDP-поток, а не сигнатуру WireGuard.
+     *
+     * Jc/Jmin/Jmax и часть I-пакетов рандомизируются на каждую генерацию:
+     * фиксированные размеры — это готовый фингерпринт, по нему и банят.
+     */
     private static List<String> buildAwg(String template, boolean masking) {
         List<String> out = new ArrayList<>();
-        if (template == null || template.trim().isEmpty()) return out;
+        if (!masking) return out; // обычный WireGuard
 
-        if (masking) {
-            // забираем обфускацию из шаблона, но S1..S4 всегда 0:
-            // Cloudflare — обычный WireGuard, любой префикс в handshake его ломает.
-            // Jc/I-пакеты — отдельные мусорные датаграммы, сервер их просто игнорирует,
-            // зато DPI видит «не WireGuard» и реже режет поток.
-            for (String k : AWG_KEYS) {
-                String v = field(template, k);
-                if (v.isEmpty()) continue;
-                if (k.startsWith("S")) v = "0";
-                out.add(k + " = " + v);
-            }
-            return out;
-        }
+        // для Cloudflare всегда стандартные типы сообщений и нулевые паддинги
+        out.add("S1 = 0");
+        out.add("S2 = 0");
+        out.add("S3 = 0");
+        out.add("S4 = 0");
+        out.add("H1 = 1");
+        out.add("H2 = 2");
+        out.add("H3 = 3");
+        out.add("H4 = 4");
 
-        // без маскировки — только типы сообщений: H1..H4. если их нет, обычный WG.
-        for (int i = 1; i <= 4; i++) {
-            String v = field(template, "H" + i);
-            if (!v.isEmpty()) out.add("H" + i + " = " + v);
-        }
+        int jmin = 48 + RNG.nextInt(73);              // 48..120
+        int jmax = jmin + 300 + RNG.nextInt(501);     // jmin+300..jmin+800
+        out.add("Jc = " + (4 + RNG.nextInt(9)));      // 4..12 мусорных пакетов
+        out.add("Jmin = " + jmin);
+        out.add("Jmax = " + jmax);
+
+        // I1 (QUIC Initial) и I2/I4 (TLS/DNS-подобные) — структурные маски из
+        // шаблона, они реально похожи на чужой протокол. I3/I5 рандомизируем.
+        String i1 = template == null ? "" : field(template, "I1");
+        String i2 = template == null ? "" : field(template, "I2");
+        String i4 = template == null ? "" : field(template, "I4");
+        out.add("I1 = " + (i1.isEmpty() ? quicLikeInitial() : i1));
+        out.add("I2 = " + (i2.isEmpty() ? tlsLikeHello() : i2));
+        out.add("I3 = <b 0x" + hex(12 + RNG.nextInt(20)) + ">");
+        out.add("I4 = " + (i4.isEmpty() ? dnsLikeQuery() : i4));
+        out.add("I5 = <r " + (6 + RNG.nextInt(22)) + ">");
         return out;
+    }
+
+    /**
+     * Перекладывает обфускацию в готовом конфиге перед подключением.
+     * Нужно для импортированных/встроенных WARP-конфигов: их I/J-параметры
+     * статичны и уже сидят в фингерпринтах DPI, поэтому каждый коннект получает
+     * свежий набор обманок. Обычный WireGuard и чужие серверы не трогаем.
+     */
+    static String hardenForDpi(String raw, boolean masking) {
+        return hardenForDpi(raw, masking, false);
+    }
+
+    static String hardenForDpi(String raw, boolean masking, boolean forceCloudflare) {
+        if (raw == null || !masking) return raw;
+        String low = raw.toLowerCase(Locale.ROOT);
+        boolean cf = forceCloudflare
+                || low.contains("cloudflareclient.com")
+                || raw.contains("162.159.") || raw.contains("188.114.")
+                || low.contains("\nreserved") || low.startsWith("reserved");
+        if (!cf) return raw;
+
+        List<String> awg = buildAwg(raw, true);
+        String[] lines = raw.replace("\r\n", "\n").split("\n", -1);
+        StringBuilder sb = new StringBuilder(raw.length() + 512);
+        boolean inIface = false;
+        boolean injected = false;
+        for (String line : lines) {
+            String t = line.trim();
+            if (t.startsWith("[") && t.endsWith("]")) {
+                inIface = t.equalsIgnoreCase("[Interface]");
+                sb.append(line).append('\n');
+                if (inIface) {
+                    for (String a : awg) sb.append(a).append('\n');
+                    injected = true;
+                }
+                continue;
+            }
+            if (inIface && isAwgKey(t)) continue;
+            sb.append(line).append('\n');
+        }
+        if (!injected) {
+            for (String a : awg) sb.append(a).append('\n');
+        }
+        return sb.toString();
+    }
+
+    private static boolean isAwgKey(String line) {
+        int eq = line.indexOf('=');
+        if (eq < 0) return false;
+        String k = line.substring(0, eq).trim().toUpperCase(Locale.ROOT);
+        if (k.equals("JC") || k.equals("JMIN") || k.equals("JMAX")) return true;
+        if (k.length() != 2) return false;
+        char c = k.charAt(0);
+        char n = k.charAt(1);
+        if (n < '1' || n > '5') return false;
+        return c == 'S' || c == 'H' || c == 'I';
+    }
+
+    private static String hex(int n) {
+        byte[] b = new byte[n];
+        RNG.nextBytes(b);
+        StringBuilder sb = new StringBuilder(n * 2);
+        for (byte x : b) sb.append(String.format(Locale.ROOT, "%02x", x & 0xFF));
+        return sb.toString();
+    }
+
+    /** Минимально валидный заголовок QUIC Initial (long header), payload мусорный. */
+    private static String quicLikeInitial() {
+        byte[] dcid = new byte[8];
+        RNG.nextBytes(dcid);
+        int payload = 400 + RNG.nextInt(700);
+        StringBuilder sb = new StringBuilder();
+        sb.append(String.format(Locale.ROOT, "%02x", 0xC0 | RNG.nextInt(16))); // long header
+        sb.append("00000001");          // version 1
+        sb.append("08").append(toHex(dcid)); // dcid len 8 + dcid
+        sb.append("00");                // scid len 0
+        sb.append("00");                // token len 0
+        sb.append(String.format(Locale.ROOT, "%04x", 0x4000 | (payload & 0x3FFF)));
+        sb.append(hex(payload));
+        return "<b 0x" + sb + ">";
+    }
+
+    /** TLS 1.2/1.3 ClientHello: валидный record-заголовок, внутри шум. */
+    private static String tlsLikeHello() {
+        int body = 180 + RNG.nextInt(220);
+        byte[] rnd = new byte[body];
+        RNG.nextBytes(rnd);
+        StringBuilder sb = new StringBuilder();
+        sb.append("160301");            // handshake + TLS1.0 record (совместимо)
+        sb.append(String.format(Locale.ROOT, "%04x", (body + 4) & 0xFFFF));
+        sb.append("01");                // client_hello
+        sb.append(String.format(Locale.ROOT, "%06x", body & 0xFFFFFF));
+        sb.append(toHex(rnd));
+        return "<b 0x" + sb + ">";
+    }
+
+    /** DNS-запрос: заголовок + случайное имя, чтобы трафик читался как DNS. */
+    private static String dnsLikeQuery() {
+        byte[] id = new byte[2];
+        RNG.nextBytes(id);
+        byte[] label = new byte[4 + RNG.nextInt(10)];
+        RNG.nextBytes(label);
+        StringBuilder sb = new StringBuilder();
+        sb.append(toHex(id));
+        sb.append("0100");              // recursion desired
+        sb.append("0001000000000000");  // qd=1
+        sb.append(String.format(Locale.ROOT, "%02x", label.length & 0x3F));
+        sb.append(toHex(label));
+        sb.append("0000010001");        // type A, class IN
+        return "<b 0x" + sb + ">";
+    }
+
+    private static String toHex(byte[] b) {
+        StringBuilder sb = new StringBuilder(b.length * 2);
+        for (byte x : b) sb.append(String.format(Locale.ROOT, "%02x", x & 0xFF));
+        return sb.toString();
     }
 
     // ------------------------------------------------------------ helpers

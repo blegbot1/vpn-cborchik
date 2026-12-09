@@ -32,6 +32,21 @@ public class WarpTunnelService extends VpnService {
     private static volatile String lastStatus = "";
     /** порт, на котором в этом процессе последний раз был handshake. */
     private static volatile String lastGoodPort = "";
+    /** endpoint-IP, на котором в этом процессе последний раз был handshake. */
+    private static volatile String lastGoodHost = "";
+    /** отпечаток конфига, к которому относятся lastGoodHost/lastGoodPort. */
+    private static volatile int lastGoodSig = 0;
+    /**
+     * Anycast-IP Cloudflare WARP. Если домен/DNS режут или конкретный IP
+     * заблокирован — перебираем напрямую, не полагаясь на резолв.
+     */
+    private static final String[] WARP_HOSTS = {
+            "162.159.192.1", "162.159.192.2", "162.159.192.6",
+            "162.159.193.1", "162.159.193.2", "162.159.195.1",
+            "188.114.96.1", "188.114.97.1", "188.114.98.1", "188.114.99.1"
+    };
+    /** бюджет перебора endpoint'ов в одной попытке подключения, мс. */
+    private static final long CONNECT_BUDGET_MS = 58000L;
 
     private Thread worker;
     private volatile int handle = -1;
@@ -120,8 +135,13 @@ public class WarpTunnelService extends VpnService {
         return START_NOT_STICKY;
     }
 
-    private String loadDefault() {
-        try (java.io.InputStream in = getAssets().open("warp_test.conf")) {
+    /** «маскировка» из настроек UI; по умолчанию включена. */
+    private boolean maskingEnabled() {
+        return getSharedPreferences("cyberportal_lite", MODE_PRIVATE)
+                .getBoolean("warp_mask", true);
+    }
+
+    private String loadDefault() {        try (java.io.InputStream in = getAssets().open("warp_test.conf")) {
             java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream();
             byte[] buf = new byte[8192];
             int n;
@@ -140,29 +160,40 @@ public class WarpTunnelService extends VpnService {
             String base = resolveEndpoint(cfg.raw);
             byte[] reserved = reservedBytes(cfg.raw);
             boolean useRelay = reserved != null && !isZeroReserved(reserved);
-            String realHost = endpointHost(base);
-            String[] ports = candidatePorts(base);
+            boolean cfCfg = isCloudflare(base, endpointHost(base));
+            java.util.List<String[]> attempts = candidateEndpoints(base, raw.hashCode());
+            long deadline = System.currentTimeMillis() + CONNECT_BUDGET_MS;
             int good = -1;
             String lastErr = "нет ответа от сервера (handshake)";
+            AppLog.i(TAG, "dpi masking " + (maskingEnabled() ? "on" : "off"));
 
-            for (String port : ports) {
+            for (String[] attempt : attempts) {
+                String host = attempt[0];
+                String port = attempt[1];
                 if (gen != runGen || monitorStop) throw new IllegalStateException("остановлено");
+                long left = deadline - System.currentTimeMillis();
+                if (left < 900) {
+                    AppLog.w(TAG, "connect budget exhausted after " + attempts.indexOf(attempt) + " attempts");
+                    break;
+                }
 
                 WarpRelay r = null;
                 String ini;
                 if (useRelay) {
                     try {
-                        r = WarpRelay.start(this, realHost, parseIntSafe(port, WarpRegistrar.DEFAULT_PORT), reserved);
-                        ini = withPort(base, String.valueOf(r.port()));
+                        r = WarpRelay.start(this, host, parseIntSafe(port, WarpRegistrar.DEFAULT_PORT), reserved);
+                        // движок должен смотреть в локальный релей, а не на реальный host
+                        ini = withEndpoint(base, "127.0.0.1", String.valueOf(r.port()));
                     } catch (Throwable e) {
                         AppLog.w(TAG, "relay start failed: " + e);
-                        ini = withPort(base, port);
+                        ini = withEndpoint(base, host, port);
                     }
                 } else {
-                    ini = withPort(base, port);
+                    ini = withEndpoint(base, host, port);
                 }
                 ini = stripReserved(ini);
-                broadcast("статус: подключение (порт " + port + ")...");
+                ini = WarpRegistrar.hardenForDpi(ini, maskingEnabled(), cfCfg);
+                broadcast("статус: подключение (" + host + ":" + port + ")...");
 
                 Builder b = new Builder();
                 b.setSession("vpn-cborchik");
@@ -225,19 +256,22 @@ public class WarpTunnelService extends VpnService {
                 }
                 try { protect(GoBackend.awgGetSocketV4(h)); } catch (Throwable e) { AppLog.w(TAG, "protect v4: " + e); }
                 try { protect(GoBackend.awgGetSocketV6(h)); } catch (Throwable e) { AppLog.w(TAG, "protect v6: " + e); }
-                AppLog.i(TAG, "endpoint port " + port + " handle " + h
+                AppLog.i(TAG, "endpoint " + host + ":" + port + " handle " + h
                         + (r != null ? " via relay " + r.port() : ""));
 
-                boolean ok = waitHandshake(h, 4500, gen);
+                long waitMs = Math.min(4500L, Math.max(900L, deadline - System.currentTimeMillis()));
+                boolean ok = waitHandshake(h, waitMs, gen);
                 if (ok && gen == runGen && !monitorStop) {
                     good = h;
                     relay = r;
                     lastGoodPort = port;
-                    displayEndpoint = r != null ? realHost + ":" + port : "";
-                    AppLog.i(TAG, "handshake ok on port " + port);
+                    lastGoodHost = host;
+                    lastGoodSig = raw.hashCode();
+                    displayEndpoint = host + ":" + port;
+                    AppLog.i(TAG, "handshake ok on " + host + ":" + port);
                     break;
                 }
-                AppLog.w(TAG, "no handshake on port " + port + ", next");
+                AppLog.w(TAG, "no handshake on " + host + ":" + port + ", next");
                 synchronized (nativeLock) {
                     // handle ещё не публиковался, поэтому только этот поток мог владеть h
                     try { GoBackend.awgTurnOff(h); } catch (Throwable ignored) { }
@@ -314,24 +348,80 @@ public class WarpTunnelService extends VpnService {
         return 0;
     }
 
-    /** порты для перебора: рабочий порт прошлой сессии, текущий из конфига,
-     *  затем стандартные WARP-порты. 2408 у многих провайдеров зарезан, поэтому
-     *  не ставим его первым, даже если он идёт из сгенерированного конфига. */
-    private static String[] candidatePorts(String ini) {
+    /**
+     * Пары host:port для перебора.
+     * Не Cloudflare — только то, что в конфиге (чужие WG-серверы не трогаем).
+     * Cloudflare WARP — рабочий endpoint прошлой сессии, затем текущий хост на
+     * всех портах (443/53 реже режут, 2408 часто мёртв), затем другие anycast-IP,
+     * чтобы пережить блокировку конкретного адреса/домена.
+     */
+    private static java.util.List<String[]> candidateEndpoints(String ini, int sig) {
+        java.util.List<String[]> out = new java.util.ArrayList<>();
+        String host = endpointHost(ini);
         String cur = endpointPort(ini);
-        String low = ini.toLowerCase(java.util.Locale.ROOT);
-        // WARP-эндпоинты Cloudflare: 162.159.x.x / 188.114.x.x + маска engage.*
-        boolean cloudflare = low.contains("cloudflareclient.com")
-                || ini.contains("162.159.")
-                || ini.contains("188.114.")
-                || low.contains("reserved");
-        if (!cloudflare) return new String[]{cur.isEmpty() ? "51820" : cur};
-        java.util.LinkedHashSet<String> set = new java.util.LinkedHashSet<>();
-        String last = lastGoodPort;
-        if (last != null && !last.isEmpty()) set.add(last);
-        if (!cur.isEmpty() && !"2408".equals(cur)) set.add(cur);
-        for (String p : new String[]{"500", "4500", "1701", "2408"}) set.add(p);
-        return set.toArray(new String[0]);
+        if (!isCloudflare(ini, host)) {
+            out.add(new String[]{host, cur.isEmpty() ? "51820" : cur});
+            return out;
+        }
+
+        // запоминаем рабочий endpoint только для того же конфига: иначе после
+        // переключения на другой WARP первые попытки уходят в прошлый сервер
+        boolean sameCfg = sig != 0 && sig == lastGoodSig;
+        java.util.LinkedHashSet<String> ports = new java.util.LinkedHashSet<>();
+        if (sameCfg && lastGoodPort != null && !lastGoodPort.isEmpty()) ports.add(lastGoodPort);
+        ports.add("443");                       // UDP/443 — маскируется под QUIC
+        if (!cur.isEmpty()) ports.add(cur);
+        ports.add("500");
+        ports.add("4500");
+        ports.add("1701");
+        ports.add("53");                        // UDP/53 — почти никогда не режут
+        ports.add("2408");
+
+        java.util.List<String> hosts = new java.util.ArrayList<>();
+        if (sameCfg && lastGoodHost != null && !lastGoodHost.isEmpty()) hosts.add(lastGoodHost);
+        // awg-go не резолвит hostname: если DNS не сработал, host остался строкой —
+        // такой endpoint движку бесполезен, сразу идём по anycast-IP
+        if (isIpLiteral(host) && !hosts.contains(host)) hosts.add(host);
+        for (String h : WARP_HOSTS) if (!hosts.contains(h)) hosts.add(h);
+
+        // первый хост — все порты; остальные — только самые живучие
+        for (String p : ports) out.add(new String[]{hosts.get(0), p});
+        for (int i = 1; i < hosts.size(); i++) {
+            for (String p : new String[]{"443", "500", "4500"}) {
+                out.add(new String[]{hosts.get(i), p});
+            }
+            if (out.size() >= 18) break;
+        }
+        return out;
+    }
+
+    private static boolean isIpLiteral(String s) {
+        if (s == null || s.isEmpty()) return false;
+        if (s.contains(":")) return true;           // IPv6
+        if (!s.matches("[0-9.]+")) return false;    // hostname
+        String[] parts = s.split("\\.");
+        if (parts.length != 4) return false;
+        for (String p : parts) {
+            try {
+                int v = Integer.parseInt(p);
+                if (v < 0 || v > 255) return false;
+            } catch (Throwable t) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /**
+     * Ротацию host'ов делаем только для настоящих Cloudflare-эндпоинтов.
+     * Сторонние домены-релеи (llimonix и т.п.) слушают свой хост/порт —
+     * подменять их на anycast-IP нельзя, иначе туннель просто не поднимется.
+     */
+    private static boolean isCloudflare(String ini, String host) {
+        if (host == null) return false;
+        String h = host.toLowerCase(java.util.Locale.ROOT);
+        if (h.contains("cloudflareclient.com")) return true;
+        return h.startsWith("162.159.") || h.startsWith("188.114.");
     }
 
     private static String endpointPort(String ini) {
@@ -347,22 +437,14 @@ public class WarpTunnelService extends VpnService {
         return "";
     }
 
-    private static String withPort(String ini, String port) {
+    /** Заменяет Endpoint на host:port. */
+    private static String withEndpoint(String ini, String host, String port) {
         String[] lines = ini.split("\n", -1);
         for (int i = 0; i < lines.length; i++) {
             String t = lines[i].trim();
             int eq = t.indexOf('=');
             if (eq < 0) continue;
             if (!t.substring(0, eq).trim().equalsIgnoreCase("endpoint")) continue;
-            String v = t.substring(eq + 1).trim();
-            String host = v;
-            if (v.startsWith("[")) {
-                int end = v.indexOf(']');
-                if (end > 0) host = v.substring(0, end + 1);
-            } else {
-                int colon = v.lastIndexOf(':');
-                if (colon > 0) host = v.substring(0, colon);
-            }
             lines[i] = "Endpoint = " + host + ":" + port;
             break;
         }

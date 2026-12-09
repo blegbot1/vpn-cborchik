@@ -64,6 +64,27 @@ final class WarpRelay {
         } catch (Throwable e) {
             AppLog.w(TAG, "protect relay socket: " + e);
         }
+        sendDecoys();
+    }
+
+    /**
+     * «Запретка» для UDP: перед handshake кидаем несколько случайных датаграмм
+     * с чужим long-header. Сервер их игнорирует, а flow-DPI не видит чистую
+     * сигнатуру WireGuard (короткая посылка фикс. размера с type=1).
+     */
+    private void sendDecoys() {
+        try {
+            java.util.Random rnd = new java.util.Random();
+            for (int i = 0; i < 6; i++) {
+                int n = 48 + rnd.nextInt(1100);
+                byte[] b = new byte[n];
+                rnd.nextBytes(b);
+                b[0] = (byte) (0xC0 | (rnd.nextInt() & 0x0F));
+                remote.send(new DatagramPacket(b, n, target));
+            }
+        } catch (Throwable t) {
+            AppLog.w(TAG, "decoys: " + t);
+        }
     }
 
     int port() {
