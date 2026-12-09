@@ -121,9 +121,14 @@ public class EngineVpnService extends VpnService {
         }
         if (ACTION_STOP.equals(action) || intent == null) {
             final int g = runGen;
+            boolean was = running;
             markStopFlags();
+            // tun закрываем сразу: releaseNatives может застрять на nativeLock,
+            // если Gfvpnclient.start() всё ещё висит на мёртвом сервере
+            closeTun(tun);
             stopExec.execute(() -> releaseNatives(g));
             try { stopForeground(STOP_FOREGROUND_REMOVE); } catch (Throwable ignored) { }
+            if (was) broadcast("статус: отключено");
             stopSelf();
             return START_NOT_STICKY;
         }
@@ -453,6 +458,7 @@ public class EngineVpnService extends VpnService {
     public void onRevoke() {
         final int g = runGen;
         markStopFlags();
+        closeTun(tun);
         stopExec.execute(() -> releaseNatives(g));
         stopSelf();
     }
@@ -462,6 +468,7 @@ public class EngineVpnService extends VpnService {
         destroyed = true;
         final int g = runGen;
         markStopFlags();
+        closeTun(tun);
         stopExec.execute(() -> releaseNatives(g));
         super.onDestroy();
     }

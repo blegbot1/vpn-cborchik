@@ -1941,7 +1941,9 @@ public class MainActivity extends Activity {
     /* ---------------- подключение ---------------- */
 
     private void toggle() {
-        if (vpnOn()) {
+        // «Подключение…» тоже гасим: иначе повторный тап во время нативного
+        // start просто запускал ещё одну сессию поверх зависшей
+        if (vpnOn() || connecting) {
             stopAll();
             return;
         }
@@ -1967,7 +1969,12 @@ public class MainActivity extends Activity {
 
     private void startEngineNow() {
         // сначала гасим WARP: два VpnService одновременно дерутся за tun и
-        // система рвёт предыдущий туннель (раньше это выглядело как вылет)
+        // система рвёт предыдущий туннель (раньше это выглядело как вылет).
+        // stopService тут не годится: система держит сервис через bind, и без
+        // ACTION_STOP его tun/уведомление жили бы до принудительного отзыва.
+        if (SRC_WARP.equals(activeSrc) || warpOn()) {
+            sendStop(WarpTunnelService.class, WarpTunnelService.ACTION_STOP);
+        }
         activeSrc = SRC_ENGINE;
         stopService(new Intent(this, WarpTunnelService.class));
         warpUp = false;
@@ -1997,6 +2004,9 @@ public class MainActivity extends Activity {
 
     private void startWarpNow() {
         // гасим обычный движок, иначе он останется держать свой tun и Go-рантайм
+        if (SRC_ENGINE.equals(activeSrc) || engineOn()) {
+            sendStop(EngineVpnService.class, EngineVpnService.ACTION_STOP);
+        }
         activeSrc = SRC_WARP;
         stopService(new Intent(this, EngineVpnService.class));
         engineUp = false;
@@ -2095,9 +2105,15 @@ public class MainActivity extends Activity {
     }
 
     private void stopAll() {
-        // просто останавливаем сервисы: startService(ACTION_STOP) перед этим
-        // заново поднимал их, плодил worker'ы и FGS-возню
+        // stopService() не вызывает onDestroy у VpnService, пока систему держит
+        // bind (VPN поднят): туннель и уведомление остаются жить, а статистика
+        // продолжает приходить — UI снова показывает «Подключено». Настоящая
+        // остановка — явный ACTION_STOP внутри сервиса.
+        boolean warpWas = SRC_WARP.equals(activeSrc) || warpOn();
+        boolean engineWas = SRC_ENGINE.equals(activeSrc) || engineOn();
         activeSrc = "";
+        if (warpWas) sendStop(WarpTunnelService.class, WarpTunnelService.ACTION_STOP);
+        if (engineWas) sendStop(EngineVpnService.class, EngineVpnService.ACTION_STOP);
         stopService(new Intent(this, WarpTunnelService.class));
         stopService(new Intent(this, EngineVpnService.class));
         wantOn = false;
@@ -2114,6 +2130,18 @@ public class MainActivity extends Activity {
         resetStats();
         appendLog("остановка...");
         refreshStatus();
+    }
+
+    /** Отправляет сервису его собственный ACTION_STOP. startService отсюда
+     *  безопасен: сервис уже запущен и на переднем плане. */
+    private void sendStop(Class<?> svc, String action) {
+        try {
+            Intent i = new Intent(this, svc);
+            i.setAction(action);
+            startService(i);
+        } catch (Throwable t) {
+            AppLog.w("CPLite/UI", "stop intent failed: " + t);
+        }
     }
 
     private void resetStats() {
