@@ -1,6 +1,7 @@
 package com.cyberportal.lite;
 
 import android.Manifest;
+import android.annotation.SuppressLint;
 import android.animation.ValueAnimator;
 import android.app.Activity;
 import android.content.BroadcastReceiver;
@@ -477,6 +478,9 @@ public class MainActivity extends Activity {
     }
 
     @Override
+    // 3-аргументный registerReceiver в ветке SDK < 33 — флаг не нужен,
+    // lint не видит guard и ругается на строку ниже
+    @SuppressLint("UnspecifiedRegisterReceiverFlag")
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         setContentView(R.layout.activity_main);
