@@ -1,0 +1,264 @@
+package com.cyberportal.lite;
+
+import android.content.Context;
+import android.content.Intent;
+import android.net.Uri;
+import android.os.Build;
+import android.os.Handler;
+import android.os.Looper;
+import android.provider.Settings;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.nio.charset.StandardCharsets;
+
+/**
+ * Автообновление с GitHub: берёт последний релиз репозитория vpn-cborchik,
+ * качает apk-ассет в cache и отдаёт его установщику через {@link ApkProvider}.
+ */
+public final class UpdateManager {
+
+    private static final String TAG = "CPLite/Update";
+    private static final String API =
+            "https://api.github.com/repos/blegbot1/vpn-cborchik/releases/latest";
+    private static final String PREFS = "cyberportal_lite";
+    private static final String KEY_LAST = "update_last_check";
+    /** авто-проверка не чаще раза в 6 часов. */
+    private static final long AUTO_EVERY_MS = 6L * 60L * 60L * 1000L;
+    /** меньше этого — точно не apk, а страница ошибки. */
+    private static final long MIN_APK = 64L * 1024L;
+
+    public static final class Result {
+        public String status = "";
+        public String version = "";
+        public boolean update = false;
+        public boolean ready = false;
+    }
+
+    public interface Cb {
+        void onResult(Result r);
+    }
+
+    private UpdateManager() {
+    }
+
+    public static File apkFile(Context ctx) {
+        return new File(ctx.getCacheDir(), "update.apk");
+    }
+
+    public static Uri apkUri(Context ctx) {
+        return Uri.parse("content://" + ApkProvider.AUTHORITY + "/update.apk");
+    }
+
+    /** Проверка/скачивание в фоне, ответ приходит в main thread. */
+    public static void check(final Context ctx, final boolean manual, final Cb cb) {
+        final Handler main = new Handler(Looper.getMainLooper());
+        final Context app = ctx.getApplicationContext();
+        new Thread(() -> {
+            Result r;
+            try {
+                r = doCheck(app, manual);
+            } catch (Throwable t) {
+                AppLog.e(TAG, "проверка обновления", t);
+                r = new Result();
+                r.status = "обновление: ошибка — " + shortErr(t);
+            }
+            final Result out = r;
+            main.post(() -> cb.onResult(out));
+        }, "update-check").start();
+    }
+
+    public static void clearApk(Context ctx) {
+        try {
+            File f = apkFile(ctx);
+            if (f.exists()) f.delete();
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /** Запускает системный установщик; false — нет файла или нет разрешения. */
+    public static boolean install(Context ctx) {
+        File f = apkFile(ctx);
+        if (!f.exists() || f.length() < MIN_APK) return false;
+        if (Build.VERSION.SDK_INT >= 26
+                && !ctx.getPackageManager().canRequestPackageInstalls()) {
+            try {
+                Intent i = new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                        Uri.parse("package:" + ctx.getPackageName()));
+                i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                ctx.startActivity(i);
+            } catch (Throwable t) {
+                AppLog.w(TAG, "настройки установки: " + t);
+            }
+            return false;
+        }
+        Intent i = new Intent(Intent.ACTION_VIEW);
+        i.setDataAndType(apkUri(ctx), "application/vnd.android.package-archive");
+        i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_GRANT_READ_URI_PERMISSION);
+        try {
+            ctx.startActivity(i);
+            return true;
+        } catch (Throwable t) {
+            AppLog.e(TAG, "установка", t);
+            return false;
+        }
+    }
+
+    private static Result doCheck(Context ctx, boolean manual) throws Exception {
+        Result r = new Result();
+        long now = System.currentTimeMillis();
+        long last = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                .getLong(KEY_LAST, 0);
+        if (!manual && now - last < AUTO_EVERY_MS) {
+            r.status = "обновление: проверено недавно";
+            return r;
+        }
+
+        AppLog.i(TAG, "смотрю последний релиз");
+        JSONObject rel = httpJson(API);
+        String tag = rel.optString("tag_name", "");
+        if (tag.isEmpty()) tag = rel.optString("name", "?");
+        String url = null;
+        long size = 0;
+        JSONArray assets = rel.optJSONArray("assets");
+        if (assets != null) {
+            for (int i = 0; i < assets.length(); i++) {
+                JSONObject a = assets.optJSONObject(i);
+                if (a == null) continue;
+                String name = a.optString("name", "");
+                if (!name.toLowerCase(java.util.Locale.ROOT).endsWith(".apk")) continue;
+                url = a.optString("browser_download_url", "");
+                size = a.optLong("size", 0);
+                break;
+            }
+        }
+        if (url == null || url.isEmpty()) {
+            r.status = "обновление: в " + tag + " нет apk";
+            return r;
+        }
+        if (!newer(tag, BuildConfig.VERSION_NAME)) {
+            r.status = "обновление: последняя версия " + tag;
+            markChecked(ctx, now);
+            return r;
+        }
+
+        r.version = tag;
+        r.update = true;
+        r.status = "обновление: качаю " + tag
+                + (size > 0 ? " (" + (size / 1024 / 1024) + " МБ)" : "");
+        AppLog.i(TAG, "качаю " + tag + " " + url);
+        File dst = apkFile(ctx);
+        download(url, dst);
+        long len = dst.length();
+        if (len < MIN_APK) {
+            dst.delete();
+            throw new IOException("файл не похож на apk: " + len + " байт");
+        }
+        r.ready = true;
+        r.status = "обновление: " + tag + " скачано";
+        markChecked(ctx, now);
+        AppLog.i(TAG, "готово: " + dst + " (" + len + " байт)");
+        return r;
+    }
+
+    private static void markChecked(Context ctx, long now) {
+        ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                .edit().putLong(KEY_LAST, now).apply();
+    }
+
+    private static JSONObject httpJson(String url) throws Exception {
+        HttpURLConnection c = open(url);
+        try {
+            int code = c.getResponseCode();
+            if (code != 200) {
+                throw new IOException("github " + code);
+            }
+            return new JSONObject(readAll(c.getInputStream()));
+        } finally {
+            c.disconnect();
+        }
+    }
+
+    private static void download(String url, File dst) throws Exception {
+        HttpURLConnection c = open(url);
+        File tmp = new File(dst.getParentFile(), dst.getName() + ".part");
+        try {
+            int code = c.getResponseCode();
+            if (code != 200) {
+                throw new IOException("скачивание " + code);
+            }
+            try (InputStream in = c.getInputStream();
+                 FileOutputStream out = new FileOutputStream(tmp)) {
+                byte[] buf = new byte[64 * 1024];
+                int n;
+                while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+            }
+            if (dst.exists() && !dst.delete()) throw new IOException("не удалил старый apk");
+            if (!tmp.renameTo(dst)) throw new IOException("не переименовал apk");
+        } finally {
+            c.disconnect();
+            if (tmp.exists()) tmp.delete();
+        }
+    }
+
+    private static HttpURLConnection open(String url) throws Exception {
+        HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
+        c.setConnectTimeout(15000);
+        c.setReadTimeout(30000);
+        c.setInstanceFollowRedirects(true);
+        c.setRequestProperty("User-Agent", "vpn-cborchik");
+        c.setRequestProperty("Accept", "application/vnd.github+json");
+        return c;
+    }
+
+    private static String readAll(InputStream in) throws IOException {
+        java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream();
+        byte[] buf = new byte[8192];
+        int n;
+        while ((n = in.read(buf)) > 0) bos.write(buf, 0, n);
+        return new String(bos.toByteArray(), StandardCharsets.UTF_8);
+    }
+
+    /** true, если remote-версия новее local. Тег может быть вида v1.2.3. */
+    static boolean newer(String remote, String local) {
+        int[] r = nums(remote);
+        int[] l = nums(local);
+        int len = Math.max(r.length, l.length);
+        for (int i = 0; i < len; i++) {
+            int a = i < r.length ? r[i] : 0;
+            int b = i < l.length ? l[i] : 0;
+            if (a != b) return a > b;
+        }
+        return false;
+    }
+
+    private static int[] nums(String v) {
+        if (v == null) return new int[0];
+        String s = v.trim();
+        if (s.startsWith("v") || s.startsWith("V")) s = s.substring(1);
+        int dash = s.indexOf('-');
+        if (dash > 0) s = s.substring(0, dash);
+        String[] parts = s.split("\\.");
+        int[] out = new int[parts.length];
+        for (int i = 0; i < parts.length; i++) {
+            try {
+                out[i] = Integer.parseInt(parts[i].replaceAll("[^0-9]", ""));
+            } catch (Throwable t) {
+                out[i] = 0;
+            }
+        }
+        return out;
+    }
+
+    private static String shortErr(Throwable t) {
+        String m = t.getMessage();
+        return (m == null || m.isEmpty()) ? t.getClass().getSimpleName() : m;
+    }
+}

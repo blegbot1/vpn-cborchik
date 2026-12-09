@@ -5,6 +5,9 @@ import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.content.Intent;
+import android.content.SharedPreferences;
+import android.net.ConnectivityManager;
+import android.net.Network;
 import android.net.VpnService;
 import android.os.Build;
 import android.os.ParcelFileDescriptor;
@@ -27,6 +30,15 @@ public class WarpTunnelService extends VpnService {
     private static final String TAG = "CPLite/Warp";
     private static final String CHANNEL = "cplite_vpn";
     private static final int NOTIF_ID = 1002;
+
+    /** свой файл настроек: сервис живёт в :warp и не должен затирать общий pref UI. */
+    private static final String PREFS = "warp";
+    private static final String KEY_RAW = "warp_last_raw";
+    private static final String KEY_WANT = "warp_want";
+    /** handshake WireGuard обновляется каждые ~2 мин; дольше — туннель мёртв. */
+    private static final long HANDSHAKE_STALE_MS = 210000L;
+    /** не перезапускать туннель чаще, чем раз в 15 с (шторм смены сети). */
+    private static final long NET_RESTART_GAP_MS = 15000L;
 
     private static volatile boolean running;
     private static volatile String lastStatus = "";
@@ -69,6 +81,9 @@ public class WarpTunnelService extends VpnService {
     private volatile WarpRelay relay;
     /** настоящий endpoint для UI, когда движок смотрит на локальный релей. */
     private volatile String displayEndpoint = "";
+    /** слушатель смены сети: после Wi-Fi → LTE старый UDP-сокет часто мёртв. */
+    private ConnectivityManager.NetworkCallback netCallback;
+    private volatile long lastNetRestart = 0;
 
     public static boolean isRunning() {
         return running;
@@ -91,12 +106,18 @@ public class WarpTunnelService extends VpnService {
             nm.createNotificationChannel(new NotificationChannel(CHANNEL,
                     "VPN", NotificationManager.IMPORTANCE_LOW));
         }
+        watchNetwork();
     }
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
         String action = intent == null ? null : intent.getAction();
-        if (ACTION_STOP.equals(action) || intent == null) {
+        SharedPreferences sp = getSharedPreferences(PREFS, MODE_PRIVATE);
+
+        if (ACTION_STOP.equals(action)) {
+            // явный стоп: забываем конфиг, иначе система поднимет сервис обратно
+            AppLog.i(TAG, "явный стоп");
+            sp.edit().putBoolean(KEY_WANT, false).remove(KEY_RAW).apply();
             stopTunnel();
             try { stopForeground(STOP_FOREGROUND_REMOVE); } catch (Throwable ignored) { }
             // не stopSelf(): если сразу после стопа пришёл новый старт,
@@ -104,6 +125,22 @@ public class WarpTunnelService extends VpnService {
             stopSelf(startId);
             return START_NOT_STICKY;
         }
+
+        String raw;
+        if (intent == null) {
+            // система пересоздала сервис после kill/заморозки: продолжаем то же
+            // соединение. Раньше здесь стоял «стоп» — VPN молча выключался.
+            if (!sp.getBoolean(KEY_WANT, false)) {
+                stopSelf(startId);
+                return START_NOT_STICKY;
+            }
+            raw = sp.getString(KEY_RAW, null);
+            AppLog.i(TAG, "сервис пересоздан — восстанавливаю туннель");
+        } else {
+            raw = intent.getStringExtra(EXTRA_RAW);
+        }
+        // пустой интент (система/am без extras) — тоже не теряем прошлый конфиг
+        if (raw == null || raw.trim().isEmpty()) raw = sp.getString(KEY_RAW, null);
 
         // повторный старт поверх активного туннеля — сначала снять старый.
         // startForeground вызываем ДО любого нативного stop: иначе система
@@ -116,23 +153,24 @@ public class WarpTunnelService extends VpnService {
         final long gen = ++runGen;
         myGen = gen;
 
-        final String raw = intent.getStringExtra(EXTRA_RAW);
         if (raw == null || raw.trim().isEmpty()) {
             // нет конфига — берём встроенный WARP-пример
-            String def = loadDefault();
-            if (def == null) {
+            raw = loadDefault();
+            if (raw == null || raw.trim().isEmpty()) {
                 broadcast("статус: пустой конфиг");
-                stopSelf();
+                sp.edit().putBoolean(KEY_WANT, false).apply();
+                stopForeground(STOP_FOREGROUND_REMOVE);
+                stopSelf(startId);
                 return START_NOT_STICKY;
             }
-            worker = new Thread(() -> runTunnel(def, gen), "awg-tunnel");
-            worker.start();
-            return START_NOT_STICKY;
         }
 
-        worker = new Thread(() -> runTunnel(raw, gen), "awg-tunnel");
+        // запоминаем живой конфиг: при пересоздании процесса поднимем его же
+        final String payload = raw;
+        sp.edit().putString(KEY_RAW, payload).putBoolean(KEY_WANT, true).apply();
+        worker = new Thread(() -> runTunnel(payload, gen), "awg-tunnel");
         worker.start();
-        return START_NOT_STICKY;
+        return START_STICKY;
     }
 
     /** «маскировка» из настроек UI; по умолчанию включена. */
@@ -150,6 +188,55 @@ public class WarpTunnelService extends VpnService {
         } catch (Throwable t) {
             return null;
         }
+    }
+
+    /** Wi-Fi ↔ LTE: старый UDP-сокет остаётся «живым», но пакеты уже не ходят. */
+    private void watchNetwork() {
+        try {
+            ConnectivityManager cm = getSystemService(ConnectivityManager.class);
+            if (cm == null) return;
+            netCallback = new ConnectivityManager.NetworkCallback() {
+                @Override
+                public void onAvailable(Network network) {
+                    onNetChanged();
+                }
+
+                @Override
+                public void onLost(Network network) {
+                    onNetChanged();
+                }
+            };
+            cm.registerDefaultNetworkCallback(netCallback);
+        } catch (Throwable t) {
+            AppLog.w(TAG, "network callback: " + t);
+        }
+    }
+
+    private void onNetChanged() {
+        if (!running) return;
+        long now = System.currentTimeMillis();
+        if (now - lastNetRestart < NET_RESTART_GAP_MS) return;
+        lastNetRestart = now;
+        final String raw = getSharedPreferences(PREFS, MODE_PRIVATE).getString(KEY_RAW, null);
+        if (raw == null || raw.trim().isEmpty()) return;
+        AppLog.i(TAG, "смена сети — переподключаюсь");
+        new Thread(() -> {
+            try { Thread.sleep(2500); } catch (InterruptedException ignored) { }
+            // за это время могли нажать «стоп» или переключить сервер
+            if (running) restartTunnel(raw);
+        }, "awg-net").start();
+    }
+
+    /** Внутренний перезапуск на том же конфиге (без участия UI). */
+    private boolean restartTunnel(String raw) {
+        if (raw == null || raw.trim().isEmpty()) return false;
+        stopTunnel();
+        monitorStop = false;
+        final long gen = ++runGen;
+        myGen = gen;
+        worker = new Thread(() -> runTunnel(raw, gen), "awg-tunnel");
+        worker.start();
+        return true;
     }
 
     private void runTunnel(String raw, long gen) {
@@ -530,6 +617,8 @@ public class WarpTunnelService extends VpnService {
             long prevRx = -1;
             long prevTx = -1;
             long prevAt = 0;
+            long hsSeen = -1;
+            long hsAt = System.currentTimeMillis();
             int tick = 0;
             while (!monitorStop && running && handle == h && gen == runGen) {
                 try { Thread.sleep(1000); } catch (InterruptedException e) { return; }
@@ -548,6 +637,25 @@ public class WarpTunnelService extends VpnService {
                 }
 
                 long now = System.currentTimeMillis();
+                if (u.handshakeSec != hsSeen) {
+                    hsSeen = u.handshakeSec;
+                    hsAt = now;
+                }
+                // handshake обязан обновляться (rekey ~2 мин). Тишина дольше
+                // 3.5 мин — сервер/сеть умерли, сами поднимаем туннель заново.
+                if (u.handshakeSec > 0 && now - hsAt > HANDSHAKE_STALE_MS) {
+                    AppLog.w(TAG, "handshake " + ((now - hsAt) / 1000)
+                            + " с не обновлялся — перезапуск");
+                    broadcast("статус: переподключение...");
+                    String raw = getSharedPreferences(PREFS, MODE_PRIVATE)
+                            .getString(KEY_RAW, null);
+                    if (!restartTunnel(raw)) {
+                        stopTunnel();
+                        try { stopForeground(STOP_FOREGROUND_REMOVE); } catch (Throwable ignored) { }
+                        stopSelf();
+                    }
+                    return;
+                }
                 long rxSpeed = -1;
                 long txSpeed = -1;
                 if (prevRx >= 0 && prevAt > 0 && now > prevAt) {
@@ -626,12 +734,22 @@ public class WarpTunnelService extends VpnService {
 
     @Override
     public void onRevoke() {
+        AppLog.w(TAG, "VPN отозван (другой VPN или системные настройки)");
         stopTunnel();
         stopSelf();
     }
 
     @Override
     public void onDestroy() {
+        AppLog.i(TAG, "сервис уничтожен");
+        if (netCallback != null) {
+            try {
+                ConnectivityManager cm = getSystemService(ConnectivityManager.class);
+                if (cm != null) cm.unregisterNetworkCallback(netCallback);
+            } catch (Throwable ignored) {
+            }
+            netCallback = null;
+        }
         stopTunnel();
         super.onDestroy();
     }

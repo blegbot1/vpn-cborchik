@@ -155,6 +155,10 @@ public class MainActivity extends Activity {
     private String warpCountry = "random";
     private boolean warpMode = false;
 
+    /* автообновление */
+    private TextView updateStatus;
+    private boolean updateBusy = false;
+
     private final Map<String, TextView> extraPingViews = new LinkedHashMap<>();
     private final Map<String, LinearLayout> extraRows = new LinkedHashMap<>();
     private final Map<String, String> countryCache = new HashMap<>();
@@ -535,6 +539,17 @@ public class MainActivity extends Activity {
         if (logCopy != null) logCopy.setOnClickListener(v -> copyLog());
         View logClear = findViewById(R.id.btn_log_clear);
         if (logClear != null) logClear.setOnClickListener(v -> clearLog());
+
+        TextView core = findViewById(R.id.settings_core);
+        if (core != null) {
+            core.setText("CORE  BS-ENGINE + AMNEZIAWG\nTUN   TUN → SOCKS / WARP\nUI    vpn-cborchik  //  v"
+                    + BuildConfig.VERSION_NAME);
+        }
+        updateStatus = findViewById(R.id.update_status);
+        View btnUpdate = findViewById(R.id.btn_update);
+        if (btnUpdate != null) btnUpdate.setOnClickListener(v -> checkUpdates(true));
+        // авто-проверка релиза на GitHub: раз в 6 часов, тихо
+        ui.postDelayed(() -> checkUpdates(false), 7000L);
 
         screens = new LinearLayout[]{
                 findViewById(R.id.screen_vpn),
@@ -2389,6 +2404,41 @@ public class MainActivity extends Activity {
             AppLog.w("CPLite/UI", "start service failed: " + t);
             return false;
         }
+    }
+
+    /** Проверка последнего релиза на GitHub: качает apk и предлагает установку. */
+    private void checkUpdates(boolean manual) {
+        if (updateBusy) {
+            if (manual) toast("обновление уже проверяется");
+            return;
+        }
+        updateBusy = true;
+        if (updateStatus != null) updateStatus.setText("обновление: проверка...");
+        if (manual) toast("проверяю обновления...");
+        UpdateManager.check(this, manual, r -> {
+            updateBusy = false;
+            if (updateStatus != null) updateStatus.setText(r.status);
+            AppLog.i("CPLite/UI", r.status);
+            if (r.ready) {
+                promptInstall(r.version);
+            } else if (manual && !r.update) {
+                toast(r.status);
+            }
+        });
+    }
+
+    private void promptInstall(String version) {
+        if (isFinishing() || isDestroyed()) return;
+        new android.app.AlertDialog.Builder(this)
+                .setTitle("обновление " + version)
+                .setMessage("новый apk скачан с github. установить сейчас?")
+                .setNegativeButton("ПОЗЖЕ", (d, w) -> { })
+                .setPositiveButton("УСТАНОВИТЬ", (d, w) -> {
+                    if (!UpdateManager.install(this)) {
+                        toast("разреши установку из этого источника");
+                    }
+                })
+                .show();
     }
 
     @Override

@@ -30,15 +30,52 @@
         android:textSize="10sp" />
 
     <TextView
+        android:id="@+id/settings_core"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:layout_marginTop="10dp"
         android:background="@drawable/metric_box"
         android:fontFamily="monospace"
         android:padding="10dp"
-        android:text="CORE  BS-ENGINE + AMNEZIAWG\nTUN   TUN → SOCKS / WARP\nUI    vpn-cborchik  //  v1.0"
+        android:text="CORE  BS-ENGINE + AMNEZIAWG\nTUN   TUN → SOCKS / WARP\nUI    vpn-cborchik"
         android:textColor="#ff8aaa98"
         android:textSize="11sp" />
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="8dp"
+        android:gravity="center_vertical"
+        android:orientation="horizontal">
+
+        <TextView
+            android:id="@+id/btn_update"
+            android:layout_width="wrap_content"
+            android:layout_height="38dp"
+            android:background="@drawable/hacker_button_bg"
+            android:clickable="true"
+            android:focusable="true"
+            android:fontFamily="monospace"
+            android:gravity="center"
+            android:paddingStart="14dp"
+            android:paddingEnd="14dp"
+            android:text="ОБНОВИТЬ С GITHUB"
+            android:textColor="#ff8ac8a8"
+            android:textSize="10sp"
+            android:textStyle="bold" />
+
+        <TextView
+            android:id="@+id/update_status"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_marginStart="8dp"
+            android:layout_weight="1"
+            android:fontFamily="monospace"
+            android:maxLines="2"
+            android:text="обновление: авто"
+            android:textColor="#ff6a7278"
+            android:textSize="9sp" />
+    </LinearLayout>
 
     <com.cybportal.bs.HackerTelemetryView
         android:id="@+id/hacker_telemetry"

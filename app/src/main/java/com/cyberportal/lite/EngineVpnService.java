@@ -48,6 +48,11 @@ public class EngineVpnService extends VpnService {
     private static final String CHANNEL = "cplite_vpn";
     private static final int NOTIF_ID = 1003;
 
+    /** настройки сервиса в отдельном файле: процесс :engine не должен трогать pref UI. */
+    private static final String PREFS = "engine";
+    private static final String KEY_SELECTION = "engine_last_selection";
+    private static final String KEY_TRANSPORT = "engine_last_transport";
+
     private static final String TUN_ADDR = "198.18.0.1";
     private static final int TUN_PREFIX = 32;
     private static final String TUN_ADDR6 = "fc00::1";
@@ -119,7 +124,11 @@ public class EngineVpnService extends VpnService {
             android.os.Process.killProcess(android.os.Process.myPid());
             return START_NOT_STICKY;
         }
-        if (ACTION_STOP.equals(action) || intent == null) {
+        if (ACTION_STOP.equals(action) || (intent == null && lastSelection().isEmpty())) {
+            // явный стоп или система подняла сервис, а конфига для восстановления
+            // нет — гасим; сохранённый выбор чистим, чтобы не поднимать VPN сам
+            getSharedPreferences(PREFS, MODE_PRIVATE).edit()
+                    .remove(KEY_SELECTION).remove(KEY_TRANSPORT).apply();
             final int g = runGen;
             // инвалидируем текущую сессию: worker, который сейчас ждёт join
             // старого потока, иначе после join сбросит stop-флаг и подключится
@@ -150,12 +159,35 @@ public class EngineVpnService extends VpnService {
         synchronized (startLock) {
             starting = true;
         }
-        AppLog.i(TAG, "start selection=" + intent.getStringExtra(EXTRA_SELECTION));
+
+        // intent == null — процесс сервиса пересоздан системой: берём прошлый
+        // выбор из prefs, иначе VPN замолкал бы навсегда (раньше здесь был стоп)
+        String sel;
+        String tr;
+        if (intent == null) {
+            SharedPreferences sp = getSharedPreferences(PREFS, MODE_PRIVATE);
+            sel = sp.getString(KEY_SELECTION, "");
+            tr = sp.getString(KEY_TRANSPORT, "");
+            AppLog.i(TAG, "сервис пересоздан — восстанавливаю " + sel);
+        } else {
+            sel = intent.getStringExtra(EXTRA_SELECTION);
+            tr = intent.getStringExtra(EXTRA_TRANSPORT);
+        }
+        if (sel == null) sel = "";
+        if (tr == null) tr = "";
+        if (sel.trim().isEmpty()) {
+            starting = false;
+            stopSelf(startId);
+            return START_NOT_STICKY;
+        }
+        getSharedPreferences(PREFS, MODE_PRIVATE).edit()
+                .putString(KEY_SELECTION, sel).putString(KEY_TRANSPORT, tr).apply();
+        AppLog.i(TAG, "start selection=" + sel);
 
         startForeground(NOTIF_ID, notification("подключение..."));
 
-        final String selection = intent.getStringExtra(EXTRA_SELECTION);
-        final String transport = intent.getStringExtra(EXTRA_TRANSPORT);
+        final String selection = sel;
+        final String transport = tr;
         final Thread prev = worker;
 
         worker = new Thread(() -> {
@@ -173,7 +205,12 @@ public class EngineVpnService extends VpnService {
             runEngine(gen, selection, transport);
         }, "engine-tunnel");
         worker.start();
-        return START_NOT_STICKY;
+        return START_STICKY;
+    }
+
+    private String lastSelection() {
+        String s = getSharedPreferences(PREFS, MODE_PRIVATE).getString(KEY_SELECTION, "");
+        return s == null ? "" : s;
     }
 
     private boolean cancelled(int gen) {
@@ -463,6 +500,7 @@ public class EngineVpnService extends VpnService {
 
     @Override
     public void onRevoke() {
+        AppLog.w(TAG, "VPN отозван (другой VPN или системные настройки)");
         final int g = runGen;
         runGen++; // отозванный туннель не должен «дооживать» из worker'а
         markStopFlags();
@@ -473,6 +511,7 @@ public class EngineVpnService extends VpnService {
 
     @Override
     public void onDestroy() {
+        AppLog.i(TAG, "сервис уничтожен");
         destroyed = true;
         final int g = runGen;
         markStopFlags();
