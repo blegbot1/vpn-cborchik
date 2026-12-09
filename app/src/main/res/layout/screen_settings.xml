@@ -143,7 +143,7 @@
         android:fontFamily="monospace"
         android:gravity="center"
         android:letterSpacing="0.08"
-        android:text="vpn-cborchik"
+        android:text="vpn-cborchik  //  автор: vpn-ot-cvetika"
         android:textColor="#ff5a6a70"
         android:textSize="9sp" />
 </LinearLayout>
