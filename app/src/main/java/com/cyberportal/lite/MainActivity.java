@@ -587,6 +587,18 @@ public class MainActivity extends Activity {
 
         items.addAll(Store.load(this));
         if (items.isEmpty()) preloadDefaultWarp();
+        // после перезапуска приложения проводник WARP из prefs может быть пуст
+        // (старые сборки не сохраняли его) — берём конфиг из списка, иначе
+        // кнопка «подключиться к WARP» молча ничего не делает
+        if (generatedWarpRaw == null || generatedWarpRaw.trim().isEmpty()) {
+            for (ConfigItem it : items) {
+                if (ConfigItem.TYPE_WARP.equals(it.type) && it.raw != null && !it.raw.trim().isEmpty()) {
+                    generatedWarpRaw = it.raw;
+                    saveWarp(it.raw);
+                    break;
+                }
+            }
+        }
         rebuildExtraServers();
         rebuildWarpList();
         showTab(TAB_VPN);
@@ -2344,7 +2356,10 @@ public class MainActivity extends Activity {
         try {
             String raw = readAsset("warp_test.conf");
             items.add(new ConfigItem(ConfigItem.TYPE_WARP, "WARP (встроенный)", raw));
-            if (generatedWarpRaw == null) generatedWarpRaw = raw;
+            if (generatedWarpRaw == null) {
+                generatedWarpRaw = raw;
+                saveWarp(raw);
+            }
             Store.save(this, items);
         } catch (Throwable ignored) {
         }
