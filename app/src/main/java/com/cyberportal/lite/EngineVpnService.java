@@ -38,6 +38,9 @@ public class EngineVpnService extends VpnService {
 
     public static final String ACTION_START = "com.cyberportal.lite.ENGINE_START";
     public static final String ACTION_STOP = "com.cyberportal.lite.ENGINE_STOP";
+    /** аварийное снятие процесса: нативный start на мёртвом сервере может
+     *  висеть минутами и держать nativeLock, блокируя следующий запуск. */
+    public static final String ACTION_ABORT = "com.cyberportal.lite.ENGINE_ABORT";
     public static final String EXTRA_SELECTION = "selection";
     public static final String EXTRA_TRANSPORT = "transport";
 
@@ -107,6 +110,15 @@ public class EngineVpnService extends VpnService {
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
         String action = intent == null ? null : intent.getAction();
+        if (ACTION_ABORT.equals(action)) {
+            AppLog.w(TAG, "abort: kill engine process");
+            markStopFlags();
+            try { stopForeground(STOP_FOREGROUND_REMOVE); } catch (Throwable ignored) { }
+            stopSelf();
+            // единственный способ прервать Gfvpnclient.start, зажавший nativeLock
+            android.os.Process.killProcess(android.os.Process.myPid());
+            return START_NOT_STICKY;
+        }
         if (ACTION_STOP.equals(action) || intent == null) {
             final int g = runGen;
             markStopFlags();
@@ -455,7 +467,9 @@ public class EngineVpnService extends VpnService {
     }
 
     private String clientId() {
-        SharedPreferences sp = getSharedPreferences("cyberportal_lite", MODE_PRIVATE);
+        // отдельный файл настроек: сервис живёт в процессе :engine и не должен
+        // перезаписывать общий cyberportal_lite из другого процесса
+        SharedPreferences sp = getSharedPreferences("engine", MODE_PRIVATE);
         String id = sp.getString("engine_client_id", "");
         if (id == null || id.isEmpty()) {
             id = UUID.randomUUID().toString().replace("-", "");
@@ -469,6 +483,7 @@ public class EngineVpnService extends VpnService {
         Intent i = new Intent(MainActivity.ACTION_STATE);
         i.setPackage(getPackageName());
         i.putExtra(MainActivity.EXTRA_MSG, msg);
+        i.putExtra(MainActivity.EXTRA_SRC, MainActivity.SRC_ENGINE);
         sendBroadcast(i);
     }
 

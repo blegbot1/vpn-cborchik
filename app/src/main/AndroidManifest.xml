@@ -35,6 +35,7 @@
         <service
             android:name=".EngineVpnService"
             android:exported="false"
+            android:process=":engine"
             android:permission="android.permission.BIND_VPN_SERVICE"
             android:foregroundServiceType="specialUse">
             <intent-filter>
@@ -48,6 +49,7 @@
         <service
             android:name=".WarpTunnelService"
             android:exported="false"
+            android:process=":warp"
             android:permission="android.permission.BIND_VPN_SERVICE"
             android:foregroundServiceType="specialUse">
             <intent-filter>

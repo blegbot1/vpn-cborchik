@@ -61,6 +61,11 @@ public class MainActivity extends Activity {
 
     public static final String ACTION_STATE = "com.cyberportal.lite.STATE";
     public static final String EXTRA_MSG = "msg";
+    /** кто прислал состояние: сервисы живут в разных процессах, и без метки
+     *  «отключено» от старого туннеля гасило бы статус нового */
+    public static final String EXTRA_SRC = "src";
+    public static final String SRC_ENGINE = "engine";
+    public static final String SRC_WARP = "warp";
 
     public static final String ACTION_STATS = "com.cyberportal.lite.STATS";
     public static final String EXTRA_RX = "rx";
@@ -161,8 +166,10 @@ public class MainActivity extends Activity {
     private int extraVisible = EXTRA_PAGE;
 
     private String selection = "auto";
-    private final Map<String, Integer> countryCounts = new LinkedHashMap<>();
     private final Map<String, LinearLayout> countryRows = new LinkedHashMap<>();
+    /** backend group tag -> «Страна N» */
+    private final Map<String, String> serverTitles = new LinkedHashMap<>();
+    private final List<String> serverSelections = new ArrayList<>();
 
     private int pendingAction = 0; // 0 none, 1 engine, 2 warp
     private String pendingSelection = "auto";
@@ -171,6 +178,78 @@ public class MainActivity extends Activity {
     private boolean connecting = false;
     private String lastDetail = "";
     private String lastNode = "";
+
+    /* сервисы живут в отдельных процессах (:engine / :warp) — их static-флаги
+       в этом процессе не видны, поэтому состояние ведём по broadcast'ам.
+       Свежесть подтверждаем статистикой: сервис шлёт её раз в секунду. */
+    private volatile boolean engineUp = false;
+    private volatile boolean warpUp = false;
+    private volatile long engineBeat = 0;
+    private volatile long warpBeat = 0;
+    private static final long BEAT_TTL = 12000L;
+    /** один автоматический откат на автовыбор после ошибки конкретного сервера */
+    private boolean fallbackTried = false;
+
+    /** хотим ли держать соединение: false только после явного «стоп».
+     *  Нужен сторожевому таймеру, чтобы поднимать туннель, если его убила
+     *  система или движок молча отвалился. */
+    private boolean wantOn = false;
+    private int reconnectCount = 0;
+    private long connectStartedAt = 0;
+    /** какому сервису принадлежит текущая попытка: сообщения от второго
+     *  (только что погашенного) процесса не должны сбрасывать её состояние. */
+    private volatile String activeSrc = "";
+    private static final long CONNECT_TIMEOUT_MS = 75000L;
+
+    private static final long WATCHDOG_MS = 3000L;
+    private final Runnable watchdog = new Runnable() {
+        @Override
+        public void run() {
+            if (isFinishing() || isDestroyed()) return;
+            long now = SystemClock.elapsedRealtime();
+            // долгое «подключение...» — не оставляем человека гадать: гасим и
+            // либо уходим на автовыбор, либо честно говорим, что не вышло
+            if (connecting && connectStartedAt > 0
+                    && now - connectStartedAt > CONNECT_TIMEOUT_MS) {
+                boolean wasWarp = warpMode;
+                String failed = selectionTitle();
+                if (!wasWarp && isServerTag(selection) && !fallbackTried) {
+                    fallbackTried = true;
+                    reconnectCount = 0;
+                    // нативный start мёртвого сервера может висеть минутами и
+                    // держать nativeLock — без убийства процесса новый запуск
+                    // (в том числе автовыбор) просто встанет в очередь
+                    abortEngine();
+                    connectStartedAt = now;
+                    toast("«" + failed + "» не отвечает — включаю автовыбор");
+                    ui.postDelayed(() -> {
+                        if (!isFinishing() && !isDestroyed()) {
+                            applyAutoSelection();
+                            startEngine("auto");
+                        }
+                    }, 1500L);
+                } else {
+                    stopAll();
+                    toast("не удалось подключиться за " + (CONNECT_TIMEOUT_MS / 1000) + " с");
+                }
+            }
+            if (wantOn && !connecting && !vpnOn()) {
+                if (reconnectCount < 2) {
+                    reconnectCount++;
+                    toast("соединение потеряно — переподключаюсь");
+                    if (warpMode) {
+                        if (pendingRaw != null && ensureVpnPermission()) startWarpNow();
+                    } else {
+                        startEngine(selection);
+                    }
+                } else {
+                    wantOn = false;
+                    toast("не удалось удержать соединение — нажми «подключить»");
+                }
+            }
+            ui.postDelayed(this, WATCHDOG_MS);
+        }
+    };
 
     /* статистика, приходит из сервисов */
     private long statRx = -1;
@@ -229,6 +308,16 @@ public class MainActivity extends Activity {
                 statPing = intent.getLongExtra(EXTRA_PING, -1);
                 statRxTotal = intent.getLongExtra(EXTRA_RX_TOTAL, -1);
                 statTxTotal = intent.getLongExtra(EXTRA_TX_TOTAL, -1);
+                // WARP шлёт handshake из UAPI, движок — нет: по этому признаку
+                // понимаем, какой именно сервис жив, не имея доступа к его static
+                long beat = SystemClock.elapsedRealtime();
+                if (intent.hasExtra(EXTRA_HS)) {
+                    warpUp = true;
+                    warpBeat = beat;
+                } else {
+                    engineUp = true;
+                    engineBeat = beat;
+                }
                 if (statRx > peakRx) peakRx = statRx;
                 if (statTx > peakTx) peakTx = statTx;
                 lastHandshake = intent.getLongExtra(EXTRA_HS, lastHandshake);
@@ -243,6 +332,17 @@ public class MainActivity extends Activity {
             }
             String msg = intent.getStringExtra(EXTRA_MSG);
             if (msg == null) return;
+            String src = intent.getStringExtra(EXTRA_SRC);
+            boolean srcWarp = SRC_WARP.equals(src);
+            boolean srcEngine = SRC_ENGINE.equals(src);
+            // при переключении WARP <-> движок старый сервис успевает прислать
+            // «отключено» уже после старта нового. Если принять его, connecting
+            // сбрасывается и watchdog тут же запускает вторую сессию поверх
+            // первой (а нативный start держит lock и вторая висит минутами).
+            if (!src.isEmpty() && !activeSrc.isEmpty() && !src.equals(activeSrc)) {
+                appendLog(msg);
+                return;
+            }
             lastDetail = msg;
             if (msg.startsWith("сервер:")) lastNode = msg.substring("сервер:".length()).trim();
             int pi = msg.indexOf("порт ");
@@ -252,12 +352,88 @@ public class MainActivity extends Activity {
             }
             if (msg.contains("подключено") || msg.contains("отключено") || msg.startsWith("ошибка")) {
                 connecting = false;
+                connectStartedAt = 0;
             }
-            if (msg.startsWith("ошибка")) warpMode = false;
+            if (msg.startsWith("статус: подключено")) {
+                if (srcWarp || msg.contains("(warp")) {
+                    warpUp = true;
+                    warpBeat = SystemClock.elapsedRealtime();
+                } else {
+                    engineUp = true;
+                    engineBeat = SystemClock.elapsedRealtime();
+                }
+            } else if (msg.startsWith("статус: отключено") || msg.startsWith("ошибка")) {
+                // гасим только тот сервис, который это прислал: в соседнем
+                // процессе может уже работать новый туннель
+                if (srcWarp) {
+                    warpUp = false;
+                    warpBeat = 0;
+                } else if (srcEngine) {
+                    engineUp = false;
+                    engineBeat = 0;
+                } else {
+                    warpUp = false;
+                    engineUp = false;
+                    warpBeat = 0;
+                    engineBeat = 0;
+                }
+            }
+            if (msg.startsWith("ошибка")) {
+                warpMode = false;
+                // WARP-ошибку не ретраим автоматически: обычно это мёртвый конфиг
+                if (srcWarp) wantOn = false;
+            }
+            if (msg.startsWith("движок: ошибка") || msg.startsWith("ошибка failed after")
+                    || msg.contains("failed after")
+                    || (srcEngine && msg.startsWith("ошибка"))) {
+                fallbackToAuto();
+            }
             appendLog(msg);
             refreshStatus();
         }
     };
+
+    /** Сервер-группа может быть мёртвой: движок отдаёт «failed after 100 attempts»
+     *  через пару минут. Не оставляем человека без VPN — один раз пробуем автовыбор. */
+    private void fallbackToAuto() {
+        if (fallbackTried) return;
+        if (warpMode || vpnOn()) return;
+        if (!isServerTag(selection)) return;
+        fallbackTried = true;
+        reconnectCount = 0;
+        String failed = selectionTitle();
+        // держим «connecting», иначе сторожевой таймер успеет перезапустить
+        // тот же мёртвый сервер до срабатывания отката
+        connecting = true;
+        ui.postDelayed(() -> {
+            if (isFinishing() || isDestroyed()) return;
+            toast("«" + failed + "» не отвечает — включаю автовыбор");
+            applyAutoSelection();
+            startEngine("auto");
+        }, 700L);
+    }
+
+    /** после отката на автовыбор в списке не должен гореть мёртвый сервер:
+     *  иначе следующий тумблер снова уйдёт в те же 75 секунд ожидания. */
+    private void applyAutoSelection() {
+        selection = "auto";
+        getSharedPreferences(PREFS, MODE_PRIVATE).edit()
+                .putString("server_selection", "auto").apply();
+        refreshSelectionUi();
+    }
+
+    private static boolean isServerTag(String code) {
+        if (code == null) return false;
+        switch (code) {
+            case "auto":
+            case "performance":
+            case "reliability":
+            case "whitelist-ru":
+                return false;
+            default:
+                return true;
+        }
+    }
 
     /* используем TextView как кнопку, чтобы не ловить артефакты Button-фона */
     private static final class ButtonLike {
@@ -395,6 +571,8 @@ public class MainActivity extends Activity {
         refreshWarpUi();
         selfTest();
         ui.postDelayed(sessionTicker, 1000L);
+        ui.removeCallbacks(watchdog);
+        ui.postDelayed(watchdog, WATCHDOG_MS);
         // подписки проверяются сами, в фоне, после того как UI уже отрисован
         ui.postDelayed(() -> refreshSubscriptions(false), 2500L);
 
@@ -604,13 +782,12 @@ public class MainActivity extends Activity {
         modeReliability.setOnClickListener(v -> selectServerAndConnect("reliability"));
         modeWhitelist.setOnClickListener(v -> selectServerAndConnect("whitelist-ru"));
         findViewById(R.id.btn_random_server).setOnClickListener(v -> {
-            if (countryCounts.isEmpty()) {
+            if (serverSelections.isEmpty()) {
                 selectServerAndConnect("auto");
                 return;
             }
-            List<String> keys = new ArrayList<>(countryCounts.keySet());
-            String pick = keys.get(new Random().nextInt(keys.size()));
-            toast("случайный сервер: " + countryLabel(pick));
+            String pick = serverSelections.get(new Random().nextInt(serverSelections.size()));
+            toast("случайный сервер: " + serverTitle(pick));
             selectServerAndConnect(pick);
         });
         buildCountryList();
@@ -618,20 +795,32 @@ public class MainActivity extends Activity {
     }
 
     private void selectServerAndConnect(String code) {
+        String prevSelection = selection;
+        boolean stuckEngine = connecting && !warpMode && SRC_ENGINE.equals(activeSrc)
+                && connectStartedAt > 0
+                && SystemClock.elapsedRealtime() - connectStartedAt > 10000L
+                && !code.equals(prevSelection);
         extraPicked = false;
         selection = code;
+        fallbackTried = false;
+        reconnectCount = 0;
         getSharedPreferences(PREFS, MODE_PRIVATE).edit().putString("server_selection", code).apply();
         refreshSelectionUi();
         showTab(TAB_VPN);
         lastDetail = "";
         lastNode = "";
-        boolean running = EngineVpnService.isRunning() || WarpTunnelService.isRunning();
-        if (running) {
-            stopAll();
-            ui.postDelayed(() -> startEngine(selection), 500);
-        } else {
-            startEngine(selection);
+        if (stuckEngine) {
+            // прошлый сервер всё ещё «подключается» в нативном движке: снимаем
+            // зависший процесс, иначе новая сессия встанет в очередь навсегда
+            abortEngine();
+            ui.postDelayed(() -> {
+                if (!isFinishing() && !isDestroyed()) startEngine(selection);
+            }, 1200L);
+            return;
         }
+        // если сейчас живёт WARP — startEngineNow сам его погасит; повторный
+        // запуск движка поверх движка безопасен (gen-логика в сервисе)
+        startEngine(selection);
     }
 
     private void buildCountryList() {
@@ -645,21 +834,81 @@ public class MainActivity extends Activity {
             JSONObject countries = root.optJSONObject("countries");
             if (countries == null) return;
 
-            List<String> keys = new ArrayList<>();
-            for (java.util.Iterator<String> it = countries.keys(); it.hasNext(); ) keys.add(it.next());
             final Locale ru = new Locale("ru");
-            keys.sort((a, b) -> countryName(a, ru).compareToIgnoreCase(countryName(b, ru)));
+            Map<String, List<String>> byBase = new LinkedHashMap<>();
+            JSONArray groups = root.optJSONArray("backendGroups");
+            if (groups != null) {
+                for (int i = 0; i < groups.length(); i++) {
+                    String tag = groups.optString(i, "");
+                    if (tag.isEmpty()) continue;
+                    String base = tagBase(tag);
+                    if (base.isEmpty()) continue;
+                    List<String> list = byBase.get(base);
+                    if (list == null) {
+                        list = new ArrayList<>();
+                        byBase.put(base, list);
+                    }
+                    if (!list.contains(tag)) list.add(tag);
+                }
+            }
 
-            for (String key : keys) {
-                int count = countries.optInt(key, 0);
-                countryCounts.put(key, count);
-                addCountryRow(key, count);
+            if (byBase.isEmpty()) {
+                /* нет списка backend-групп — по одной строке на страну, как раньше */
+                List<String> keys = new ArrayList<>();
+                for (java.util.Iterator<String> it = countries.keys(); it.hasNext(); ) keys.add(it.next());
+                keys.sort((a, b) -> countryName(a, ru).compareToIgnoreCase(countryName(b, ru)));
+                for (String key : keys) {
+                    serverSelections.add(key);
+                    serverTitles.put(key, countryLabel(key));
+                    addServerRow(key, countryLabel(key));
+                }
+                return;
+            }
+
+            List<String> bases = new ArrayList<>(byBase.keySet());
+            bases.sort((a, b) -> countryName(a, ru).compareToIgnoreCase(countryName(b, ru)));
+
+            for (String base : bases) {
+                List<String> tags = byBase.get(base);
+                tags.sort((a, b) -> {
+                    int na = tagNumber(a);
+                    int nb = tagNumber(b);
+                    if (na != nb) return Integer.compare(na, nb);
+                    return a.compareTo(b);
+                });
+                String name = countryName(base, ru);
+                for (int i = 0; i < tags.size(); i++) {
+                    String tag = tags.get(i);
+                    String title = name + " " + (i + 1);
+                    serverSelections.add(tag);
+                    serverTitles.put(tag, title);
+                    addServerRow(tag, title);
+                }
             }
         } catch (Throwable ignored) {
         }
     }
 
-    private void addCountryRow(final String key, int count) {
+    /** «RU010» -> «RU», «SG0» -> «SG». */
+    private static String tagBase(String tag) {
+        int i = tag == null ? 0 : tag.length();
+        while (i > 0 && Character.isDigit(tag.charAt(i - 1))) i--;
+        return i <= 0 ? "" : tag.substring(0, i).toUpperCase(Locale.ROOT);
+    }
+
+    /** Числовой хвост тега для сортировки: «RU02» -> 2, «RU1» -> 1. */
+    private static int tagNumber(String tag) {
+        int i = tag == null ? 0 : tag.length();
+        while (i > 0 && Character.isDigit(tag.charAt(i - 1))) i--;
+        if (i >= tag.length()) return 0;
+        try {
+            return Integer.parseInt(tag.substring(i));
+        } catch (Throwable t) {
+            return 0;
+        }
+    }
+
+    private void addServerRow(final String key, String title) {
         Context ctx = this;
         LinearLayout row = new LinearLayout(ctx);
         row.setOrientation(LinearLayout.HORIZONTAL);
@@ -673,7 +922,7 @@ public class MainActivity extends Activity {
         LinearLayout.LayoutParams fp = new LinearLayout.LayoutParams(dp(36), dp(36));
         fp.setMarginEnd(dp(12));
         flag.setLayoutParams(fp);
-        flag.setText(countryFlag(key));
+        flag.setText(countryFlag(tagBase(key)));
         flag.setTextSize(24);
         flag.setGravity(Gravity.CENTER);
         row.addView(flag);
@@ -681,7 +930,7 @@ public class MainActivity extends Activity {
         TextView name = new TextView(ctx);
         LinearLayout.LayoutParams np = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
         name.setLayoutParams(np);
-        name.setText(countryLabel(key));
+        name.setText(title);
         name.setTextColor(Color.parseColor("#E8F4F6"));
         name.setTextSize(15);
         name.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
@@ -689,15 +938,6 @@ public class MainActivity extends Activity {
         name.setEllipsize(TextUtils.TruncateAt.END);
         name.setGravity(Gravity.CENTER_VERTICAL);
         row.addView(name);
-
-        TextView cnt = new TextView(ctx);
-        cnt.setLayoutParams(new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-        cnt.setText(serverCount(count));
-        cnt.setTextColor(Color.parseColor("#9EB8BE"));
-        cnt.setTextSize(12);
-        cnt.setTypeface(Typeface.MONOSPACE);
-        cnt.setGravity(Gravity.CENTER_VERTICAL);
-        row.addView(cnt);
 
         row.setOnClickListener(v -> selectServerAndConnect(key));
         serverListContainer.addView(row);
@@ -732,8 +972,13 @@ public class MainActivity extends Activity {
             case "reliability": return "Надёжно";
             case "whitelist-ru": return "Белый список";
             case "auto": return "Автоматически";
-            default: return countryLabel(selection);
+            default: return serverTitle(selection);
         }
+    }
+
+    private String serverTitle(String code) {
+        String title = serverTitles.get(code);
+        return title != null ? title : countryLabel(code);
     }
 
     private String countryLabel(String key) {
@@ -766,16 +1011,6 @@ public class MainActivity extends Activity {
             sb.appendCodePoint(0x1F1E6 + (base.charAt(i) - 'A'));
         }
         return sb.toString();
-    }
-
-    private String serverCount(int n) {
-        int mod10 = n % 10;
-        int mod100 = n % 100;
-        String word;
-        if (mod10 == 1 && mod100 != 11) word = "сервер";
-        else if (mod10 >= 2 && mod10 <= 4 && (mod100 < 12 || mod100 > 14)) word = "сервера";
-        else word = "серверов";
-        return n + " " + word;
     }
 
     /* ---------------- ручные серверы ---------------- */
@@ -942,7 +1177,7 @@ public class MainActivity extends Activity {
                     + "работает WARP/WireGuard");
             return;
         }
-        if (WarpTunnelService.isRunning() && now.raw.equals(pendingRaw)) {
+        if (warpOn() && now.raw.equals(pendingRaw)) {
             toast("этот WARP уже подключён");
             return;
         }
@@ -1706,10 +1941,12 @@ public class MainActivity extends Activity {
     /* ---------------- подключение ---------------- */
 
     private void toggle() {
-        if (WarpTunnelService.isRunning() || EngineVpnService.isRunning()) {
+        if (vpnOn()) {
             stopAll();
             return;
         }
+        fallbackTried = false;
+        reconnectCount = 0;
         if (extraPicked && selected >= 0 && selected < items.size()) {
             ConfigItem it = items.get(selected);
             if (ConfigItem.TYPE_WARP.equals(it.type)) {
@@ -1729,11 +1966,19 @@ public class MainActivity extends Activity {
     }
 
     private void startEngineNow() {
+        // сначала гасим WARP: два VpnService одновременно дерутся за tun и
+        // система рвёт предыдущий туннель (раньше это выглядело как вылет)
+        activeSrc = SRC_ENGINE;
+        stopService(new Intent(this, WarpTunnelService.class));
+        warpUp = false;
+        warpBeat = 0;
+        wantOn = true;
         Intent i = new Intent(this, EngineVpnService.class);
         i.setAction(EngineVpnService.ACTION_START);
         i.putExtra(EngineVpnService.EXTRA_SELECTION, pendingSelection);
         startFg(i);
         connecting = true;
+        connectStartedAt = SystemClock.elapsedRealtime();
         warpMode = false;
         resetStats();
         lastDetail = "";
@@ -1744,27 +1989,25 @@ public class MainActivity extends Activity {
 
     private void connectWarp(String raw) {
         warpMode = true;
-        boolean running = WarpTunnelService.isRunning() || EngineVpnService.isRunning();
-        if (running) {
-            stopAll();
-            ui.postDelayed(() -> {
-                pendingAction = 2;
-                pendingRaw = raw;
-                if (ensureVpnPermission()) startWarpNow();
-            }, 500);
-            return;
-        }
+        fallbackTried = false;
         pendingAction = 2;
         pendingRaw = raw;
         if (ensureVpnPermission()) startWarpNow();
     }
 
     private void startWarpNow() {
+        // гасим обычный движок, иначе он останется держать свой tun и Go-рантайм
+        activeSrc = SRC_WARP;
+        stopService(new Intent(this, EngineVpnService.class));
+        engineUp = false;
+        engineBeat = 0;
+        wantOn = true;
         Intent i = new Intent(this, WarpTunnelService.class);
         i.setAction(WarpTunnelService.ACTION_START);
         i.putExtra(WarpTunnelService.EXTRA_RAW, pendingRaw);
         startFg(i);
         connecting = true;
+        connectStartedAt = SystemClock.elapsedRealtime();
         warpMode = true;
         resetStats();
         lastDetail = "";
@@ -1772,6 +2015,19 @@ public class MainActivity extends Activity {
         showTab(TAB_VPN);
         refreshStatus();
         pingAllOnConnect();
+    }
+
+    /** Зависший нативный start нельзя прервать иначе как сняв процесс :engine:
+     *  иначе он держит nativeLock и блокирует любой следующий запуск движка. */
+    private void abortEngine() {
+        try {
+            Intent i = new Intent(this, EngineVpnService.class);
+            i.setAction(EngineVpnService.ACTION_ABORT);
+            startService(i);
+        } catch (Throwable t) {
+            // фон/ограничения: хотя бы просим сервис остановиться
+            try { stopService(new Intent(this, EngineVpnService.class)); } catch (Throwable ignored) { }
+        }
     }
 
     private boolean ensureVpnPermission() {
@@ -1841,10 +2097,16 @@ public class MainActivity extends Activity {
     private void stopAll() {
         // просто останавливаем сервисы: startService(ACTION_STOP) перед этим
         // заново поднимал их, плодил worker'ы и FGS-возню
+        activeSrc = "";
         stopService(new Intent(this, WarpTunnelService.class));
         stopService(new Intent(this, EngineVpnService.class));
-        WarpTunnelService.markStopped();
-        EngineVpnService.markStopped();
+        wantOn = false;
+        reconnectCount = 0;
+        connectStartedAt = 0;
+        warpUp = false;
+        engineUp = false;
+        warpBeat = 0;
+        engineBeat = 0;
         connecting = false;
         warpMode = false;
         lastDetail = "";
@@ -1868,11 +2130,27 @@ public class MainActivity extends Activity {
         if (trafficGraph != null) trafficGraph.clear();
     }
 
+    /** Живой ли WARP-сервис: подтверждаем по свежей статистике, а не по static-флагу
+     *  (сервис в отдельном процессе, его статики здесь не видны). */
+    private boolean warpOn() {
+        if (warpUp && SystemClock.elapsedRealtime() - warpBeat > BEAT_TTL) warpUp = false;
+        return warpUp;
+    }
+
+    private boolean engineOn() {
+        if (engineUp && SystemClock.elapsedRealtime() - engineBeat > BEAT_TTL) engineUp = false;
+        return engineUp;
+    }
+
+    private boolean vpnOn() {
+        return warpOn() || engineOn();
+    }
+
     /** Живая сводка сессии: время, канал, средняя/пиковая скорость, объёмы. */
     private void updateSession() {
         if (sessionUptime == null) return;
         if (currentTab != TAB_VPN) return;
-        boolean on = WarpTunnelService.isRunning() || EngineVpnService.isRunning();
+        boolean on = vpnOn();
         boolean busy = connecting && !on;
 
         if (!on && !busy) {
@@ -1893,7 +2171,7 @@ public class MainActivity extends Activity {
         sessionState.setText(busy ? "LINK…" : "ONLINE");
         sessionState.setTextColor(busy ? 0xFFF3C969 : 0xFF4BFFD8);
         sessionUptime.setText(duration(sec));
-        sessionChannel.setText(WarpTunnelService.isRunning() || warpMode ? "WARP / WG" : "BS-ENGINE");
+        sessionChannel.setText(warpOn() || warpMode ? "WARP / WG" : "BS-ENGINE");
         sessionRxTotal.setText(Stats.size(statRxTotal));
         sessionTxTotal.setText(Stats.size(statTxTotal));
         if (sec >= 2 && statRxTotal >= 0 && statTxTotal >= 0) {
@@ -1924,7 +2202,7 @@ public class MainActivity extends Activity {
     }
 
     private void refreshStatus() {
-        boolean on = WarpTunnelService.isRunning() || EngineVpnService.isRunning();
+        boolean on = vpnOn();
         boolean busy = connecting && !on;
         int visual = on ? 2 : (busy ? 1 : 0);
         boolean repaint = visual != lastVisualState;
@@ -1969,7 +2247,7 @@ public class MainActivity extends Activity {
                 powerIcon.setImageResource(R.drawable.power_icon_disconnected);
             }
         }
-        if (WarpTunnelService.isRunning() || (busy && warpMode)) {
+        if (warpOn() || (busy && warpMode)) {
             nodeText.setText("WARP");
         } else {
             nodeText.setText(lastNode.isEmpty() ? selectionTitle() : "сервер: " + lastNode);
@@ -2300,6 +2578,7 @@ public class MainActivity extends Activity {
         if (idlePulse != null) idlePulse.cancel();
         ui.removeCallbacks(sessionTicker);
         ui.removeCallbacks(autoPing);
+        ui.removeCallbacks(watchdog);
         super.onDestroy();
     }
 }

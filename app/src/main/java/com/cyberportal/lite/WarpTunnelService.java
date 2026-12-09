@@ -610,6 +610,7 @@ public class WarpTunnelService extends VpnService {
         Intent i = new Intent(MainActivity.ACTION_STATE);
         i.setPackage(getPackageName());
         i.putExtra(MainActivity.EXTRA_MSG, msg);
+        i.putExtra(MainActivity.EXTRA_SRC, MainActivity.SRC_WARP);
         sendBroadcast(i);
     }
 
