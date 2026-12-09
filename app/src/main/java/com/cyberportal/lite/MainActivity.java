@@ -195,6 +195,8 @@ public class MainActivity extends Activity {
      *  система или движок молча отвалился. */
     private boolean wantOn = false;
     private int reconnectCount = 0;
+    private long lastWatchdogAt = 0;
+    private int lostTicks = 0;
     private long connectStartedAt = 0;
     /** какому сервису принадлежит текущая попытка: сообщения от второго
      *  (только что погашенного) процесса не должны сбрасывать её состояние. */
@@ -207,6 +209,16 @@ public class MainActivity extends Activity {
         public void run() {
             if (isFinishing() || isDestroyed()) return;
             long now = SystemClock.elapsedRealtime();
+            // если сам сторож не тикал дольше TTL, процесс был заморожен/вытеснен:
+            // это не потеря соединения, статистика просто не успела дойти
+            boolean delayed = lastWatchdogAt > 0 && now - lastWatchdogAt > BEAT_TTL;
+            lastWatchdogAt = now;
+            // живой сеанс обнуляет бюджет реконнектов: иначе после двух потерь
+            // за всё время приложение навсегда сдаётся и выключает VPN
+            if (!connecting && vpnOn()) {
+                reconnectCount = 0;
+                lostTicks = 0;
+            }
             // долгое «подключение...» — не оставляем человека гадать: гасим и
             // либо уходим на автовыбор, либо честно говорим, что не вышло
             if (connecting && connectStartedAt > 0
@@ -234,7 +246,11 @@ public class MainActivity extends Activity {
                 }
             }
             if (wantOn && !connecting && !vpnOn()) {
-                if (reconnectCount < 2) {
+                // две подряд проверки: единичный пропуск статистики (сеть,
+                // заморозка процесса, очередь broadcast) не должен рвать сеанс
+                if (delayed) lostTicks = 0; else lostTicks++;
+                if (lostTicks >= 2 && reconnectCount < 2) {
+                    lostTicks = 0;
                     reconnectCount++;
                     toast("соединение потеряно — переподключаюсь");
                     if (warpMode) {
@@ -242,10 +258,13 @@ public class MainActivity extends Activity {
                     } else {
                         startEngine(selection);
                     }
-                } else {
+                } else if (lostTicks >= 2) {
+                    lostTicks = 0;
                     wantOn = false;
                     toast("не удалось удержать соединение — нажми «подключить»");
                 }
+            } else {
+                lostTicks = 0;
             }
             ui.postDelayed(this, WATCHDOG_MS);
         }
@@ -1972,9 +1991,8 @@ public class MainActivity extends Activity {
         // система рвёт предыдущий туннель (раньше это выглядело как вылет).
         // stopService тут не годится: система держит сервис через bind, и без
         // ACTION_STOP его tun/уведомление жили бы до принудительного отзыва.
-        if (SRC_WARP.equals(activeSrc) || warpOn()) {
-            sendStop(WarpTunnelService.class, WarpTunnelService.ACTION_STOP);
-        }
+        // Шлём всегда — activeSrc/beat могут быть пусты после перезапуска UI.
+        sendStop(WarpTunnelService.class, WarpTunnelService.ACTION_STOP);
         activeSrc = SRC_ENGINE;
         stopService(new Intent(this, WarpTunnelService.class));
         warpUp = false;
@@ -2004,9 +2022,7 @@ public class MainActivity extends Activity {
 
     private void startWarpNow() {
         // гасим обычный движок, иначе он останется держать свой tun и Go-рантайм
-        if (SRC_ENGINE.equals(activeSrc) || engineOn()) {
-            sendStop(EngineVpnService.class, EngineVpnService.ACTION_STOP);
-        }
+        sendStop(EngineVpnService.class, EngineVpnService.ACTION_STOP);
         activeSrc = SRC_WARP;
         stopService(new Intent(this, EngineVpnService.class));
         engineUp = false;
@@ -2109,11 +2125,12 @@ public class MainActivity extends Activity {
         // bind (VPN поднят): туннель и уведомление остаются жить, а статистика
         // продолжает приходить — UI снова показывает «Подключено». Настоящая
         // остановка — явный ACTION_STOP внутри сервиса.
-        boolean warpWas = SRC_WARP.equals(activeSrc) || warpOn();
-        boolean engineWas = SRC_ENGINE.equals(activeSrc) || engineOn();
         activeSrc = "";
-        if (warpWas) sendStop(WarpTunnelService.class, WarpTunnelService.ACTION_STOP);
-        if (engineWas) sendStop(EngineVpnService.class, EngineVpnService.ACTION_STOP);
+        // шлём ACTION_STOP всегда, не полагаясь на свежесть статистики:
+        // после перезапуска процесса beat ещё не пришёл, а туннель уже живой —
+        // иначе stopService не закрывает bind'нутый VpnService
+        sendStop(WarpTunnelService.class, WarpTunnelService.ACTION_STOP);
+        sendStop(EngineVpnService.class, EngineVpnService.ACTION_STOP);
         stopService(new Intent(this, WarpTunnelService.class));
         stopService(new Intent(this, EngineVpnService.class));
         wantOn = false;

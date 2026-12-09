@@ -57,7 +57,8 @@ public final class WarpRegistrar {
     }
 
     public static final int DEFAULT_MTU = 1280;
-    public static final int DEFAULT_PORT = 2408;
+    /** 500 — рабочий порт Cloudflare у большинства провайдеров; 2408 часто режут. */
+    public static final int DEFAULT_PORT = 500;
     public static final int DEFAULT_KEEPALIVE = 25;
     public static final String DEFAULT_DNS = "1.1.1.1, 1.0.0.1";
 

@@ -30,6 +30,8 @@ public class WarpTunnelService extends VpnService {
 
     private static volatile boolean running;
     private static volatile String lastStatus = "";
+    /** порт, на котором в этом процессе последний раз был handshake. */
+    private static volatile String lastGoodPort = "";
 
     private Thread worker;
     private volatile int handle = -1;
@@ -228,6 +230,7 @@ public class WarpTunnelService extends VpnService {
                 if (ok && gen == runGen && !monitorStop) {
                     good = h;
                     relay = r;
+                    lastGoodPort = port;
                     displayEndpoint = r != null ? realHost + ":" + port : "";
                     AppLog.i(TAG, "handshake ok on port " + port);
                     break;
@@ -270,11 +273,12 @@ public class WarpTunnelService extends VpnService {
             broadcast("статус: подключено (warp/amneziawg)");
             startMonitor(good, gen);
         } catch (Throwable t) {
-            AppLog.e(TAG, "start failed", t);
-            if (gen != runGen) {
-                // это старый worker: не трогаем новый туннель
+            // штатная отмена (стоп/перезапуск) не должна выглядеть как ошибка:
+            // в логе это давало десятки "start failed: остановлено" со стектрейсом
+            if (gen != runGen || monitorStop || "остановлено".equals(t.getMessage())) {
                 return;
             }
+            AppLog.e(TAG, "start failed", t);
             broadcast("ошибка: " + t);
             stopTunnel();
             try { stopForeground(STOP_FOREGROUND_REMOVE); } catch (Throwable ignored) { }
@@ -308,7 +312,9 @@ public class WarpTunnelService extends VpnService {
         return 0;
     }
 
-    /** порты для перебора: текущий из конфига + стандартные WARP-порты. */
+    /** порты для перебора: рабочий порт прошлой сессии, текущий из конфига,
+     *  затем стандартные WARP-порты. 2408 у многих провайдеров зарезан, поэтому
+     *  не ставим его первым, даже если он идёт из сгенерированного конфига. */
     private static String[] candidatePorts(String ini) {
         String cur = endpointPort(ini);
         String low = ini.toLowerCase(java.util.Locale.ROOT);
@@ -319,8 +325,10 @@ public class WarpTunnelService extends VpnService {
                 || low.contains("reserved");
         if (!cloudflare) return new String[]{cur.isEmpty() ? "51820" : cur};
         java.util.LinkedHashSet<String> set = new java.util.LinkedHashSet<>();
-        if (!cur.isEmpty()) set.add(cur);
-        for (String p : new String[]{"2408", "500", "1701", "4500"}) set.add(p);
+        String last = lastGoodPort;
+        if (last != null && !last.isEmpty()) set.add(last);
+        if (!cur.isEmpty() && !"2408".equals(cur)) set.add(cur);
+        for (String p : new String[]{"500", "4500", "1701", "2408"}) set.add(p);
         return set.toArray(new String[0]);
     }
 
