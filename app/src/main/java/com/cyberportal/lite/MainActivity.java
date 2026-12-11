@@ -125,13 +125,19 @@ public class MainActivity extends Activity {
     private ConnectRingView connectRing;
     private TrafficGraphView trafficGraph;
     private TextView brandTitle;
+    private TextView splitToggle;
 
-    /* анимации */
+    /* анимации (вынесены в AnimationsManager) */
+    private AnimationsManager animMgr;
     private ValueAnimator ringPulse;
     private ValueAnimator statusPulse;
-    private ValueAnimator brandGlow;
     private ValueAnimator idlePulse;
-    private boolean ambientRunning;
+    private ValueAnimator brandGlow;
+    private boolean ambientRunning = false;
+    private static final Typeface TF_MONO = Typeface.MONOSPACE;
+    private static final Typeface TF_MONO_BOLD = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD);
+    private static final int CACHE_DENSITY_INIT = -1;
+    private float displayDensity = CACHE_DENSITY_INIT;
 
     /* servers screen */
     private LinearLayout modeAutomatic;
@@ -204,7 +210,10 @@ public class MainActivity extends Activity {
     /** какому сервису принадлежит текущая попытка: сообщения от второго
      *  (только что погашенного) процесса не должны сбрасывать её состояние. */
     private volatile String activeSrc = "";
-    private static final long CONNECT_TIMEOUT_MS = 75000L;
+    private static final long CONNECT_TIMEOUT_MS = 45000L;
+
+    /* kill switch: неожиданный обрыв туннеля → тревожный режим, без защиты не работаем. */
+    private KillSwitchManager killSwitch;
 
     private static final long WATCHDOG_MS = 3000L;
     private final Runnable watchdog = new Runnable() {
@@ -223,7 +232,11 @@ public class MainActivity extends Activity {
                 lostTicks = 0;
             }
             // долгое «подключение...» — не оставляем человека гадать: гасим и
-            // либо уходим на автовыбор, либо честно говорим, что не вышло
+            // либо уходим на автовыбор, либо честно говорим, что не вышло.
+            // connectStartedAt может быть 0 (сбросили по ошибке/fallback) —
+            // тогда отсчёт начинаем сейчас, иначе таймаут не сработает никогда
+            // и «Подключение…» останется навсегда.
+            if (connecting && connectStartedAt <= 0) connectStartedAt = now;
             if (connecting && connectStartedAt > 0
                     && now - connectStartedAt > CONNECT_TIMEOUT_MS) {
                 boolean wasWarp = warpMode;
@@ -244,6 +257,9 @@ public class MainActivity extends Activity {
                         }
                     }, 1500L);
                 } else {
+                    // зависший WARP (нативный awgTurnOn под nativeLock) обычным
+                    // ACTION_STOP не прервать — иначе следующий запуск встанет в очередь
+                    if (wasWarp) abortWarp();
                     stopAll();
                     toast("не удалось подключиться за " + (CONNECT_TIMEOUT_MS / 1000) + " с");
                 }
@@ -395,6 +411,7 @@ public class MainActivity extends Activity {
                     engineUp = true;
                     engineBeat = SystemClock.elapsedRealtime();
                 }
+                if (killSwitch != null) killSwitch.deactivate();
             } else if (msg.startsWith("статус: отключено") || msg.startsWith("ошибка")) {
                 // гасим только тот сервис, который это прислал: в соседнем
                 // процессе может уже работать новый туннель
@@ -409,6 +426,10 @@ public class MainActivity extends Activity {
                     engineUp = false;
                     warpBeat = 0;
                     engineBeat = 0;
+                }
+                // Kill Switch: неожиданный обрыв (не ручной стоп) → тревожный режим
+                if (!wantOn && !connecting && killSwitch != null) {
+                    killSwitch.activate();
                 }
             }
             if (msg.startsWith("ошибка")) {
@@ -436,8 +457,10 @@ public class MainActivity extends Activity {
         reconnectCount = 0;
         String failed = selectionTitle();
         // держим «connecting», иначе сторожевой таймер успеет перезапустить
-        // тот же мёртвый сервер до срабатывания отката
+        // тот же мёртвый сервер до срабатывания отката. connectStartedAt обязателен:
+        // без него таймаут не сработает и «Подключение…» зависнет навсегда
         connecting = true;
+        connectStartedAt = SystemClock.elapsedRealtime();
         ui.postDelayed(() -> {
             if (isFinishing() || isDestroyed()) return;
             toast("«" + failed + "» не отвечает — включаю автовыбор");
@@ -511,6 +534,7 @@ public class MainActivity extends Activity {
         connectRing = findViewById(R.id.connect_ring);
         trafficGraph = findViewById(R.id.traffic_graph);
         brandTitle = findViewById(R.id.brand_title);
+        splitToggle = findViewById(R.id.split_toggle);
 
         sessionState = findViewById(R.id.session_state);
         sessionUptime = findViewById(R.id.session_uptime);
@@ -578,6 +602,7 @@ public class MainActivity extends Activity {
             bouncePower();
             toggle();
         });
+        bindSplitToggle();
         findViewById(R.id.action_panel).setOnClickListener(v -> showTab(TAB_SERVERS));
         statusText.setOnClickListener(v -> showTab(TAB_SERVERS));
 
@@ -606,8 +631,7 @@ public class MainActivity extends Activity {
         rebuildExtraServers();
         rebuildWarpList();
         showTab(TAB_VPN);
-        startAmbientAnimations();
-        startBrandGlow();
+        if (animMgr != null) animMgr.startAmbient();
         refreshStatus();
         refreshWarpUi();
         selfTest();
@@ -622,6 +646,9 @@ public class MainActivity extends Activity {
         } else {
             registerReceiver(receiver, filter);
         }
+        killSwitch = new KillSwitchManager(this);
+        animMgr = new AnimationsManager(this);
+        displayDensity = getResources().getDisplayMetrics().density;
 
         // заставка — только на холодном старте; при пересоздании активити сразу прячем
         if (savedInstanceState == null) {
@@ -657,8 +684,7 @@ public class MainActivity extends Activity {
     private void showTab(int tab) {
         currentTab = tab;
         // гало дышит только на активной вкладке VPN; скрытые экраны не анимируем
-        if (tab == TAB_VPN) startIdlePulse();
-        else stopIdlePulse();
+        if (animMgr != null) { if (tab == TAB_VPN) animMgr.startIdlePulse(); else animMgr.stopIdlePulse(); }
         for (int i = 0; i < screens.length; i++) {
             screens[i].setVisibility(i == tab ? View.VISIBLE : View.GONE);
             navItems[i].setBackgroundResource(i == tab ? R.drawable.mode_tile_bg : R.drawable.bottom_nav_item_bg_land);
@@ -765,7 +791,8 @@ public class MainActivity extends Activity {
         brandGlow.start();
     }
 
-    private void setAmbient(boolean on) {        if (ambientRunning == on) return;
+    private void setAmbient(boolean on) {
+        if (ambientRunning == on) return;
         ambientRunning = on;
         if (on) {
             if (ringPulse != null && !ringPulse.isStarted()) ringPulse.start();
@@ -971,7 +998,7 @@ public class MainActivity extends Activity {
         name.setText(title);
         name.setTextColor(Color.parseColor("#E8F4F6"));
         name.setTextSize(15);
-        name.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+        name.setTypeface(TF_MONO_BOLD);
         name.setMaxLines(1);
         name.setEllipsize(TextUtils.TruncateAt.END);
         name.setGravity(Gravity.CENTER_VERTICAL);
@@ -1476,6 +1503,31 @@ public class MainActivity extends Activity {
         return new String[]{host, port};
     }
 
+    private void bindSplitToggle() {
+        if (splitToggle == null) return;
+        refreshSplitToggle();
+        splitToggle.setOnClickListener(v -> {
+            boolean on = SplitTunnel.toggle(this);
+            refreshSplitToggle();
+            toast(on
+                    ? "умный туннель: VPN только для заблокированных в РФ"
+                    : "полный туннель: весь трафик через VPN");
+            if (WarpTunnelService.isRunning() || EngineVpnService.isRunning()) {
+                toast("переподключись, чтобы применить");
+            }
+        });
+    }
+
+    private void refreshSplitToggle() {
+        if (splitToggle == null) return;
+        boolean on = SplitTunnel.enabled(this);
+        splitToggle.setText(on
+                ? "УМНЫЙ ТУННЕЛЬ · ЗАБЛОКИРОВАННЫЕ"
+                : "ПОЛНЫЙ ТУННЕЛЬ · ВЕСЬ ТРАФИК");
+        splitToggle.setBackgroundResource(on ? R.drawable.chip_status_on : R.drawable.chip_status_off);
+        splitToggle.setTextColor(Color.parseColor(on ? "#FF7CFFE2" : "#FF7A9098"));
+    }
+
     /* ---------------- WARP ---------------- */
 
     private void setupWarp() {
@@ -1522,11 +1574,35 @@ public class MainActivity extends Activity {
 
     private void updateWarpParamsSummary() {
         if (warpParamsSummary == null) return;
-        warpParamsSummary.setText("параметры: MTU " + warpMtu()
-                + " · порт " + warpPort()
-                + " · keepalive " + warpKeepalive()
-                + " · маскировка " + (warpMasking() ? "вкл" : "выкл")
-                + " · DNS " + warpDns());
+        SharedPreferences sp = getSharedPreferences(PREFS, MODE_PRIVATE);
+        StringBuilder s = new StringBuilder("параметры: MTU ").append(warpMtu())
+                .append(" · порт ").append(warpPort())
+                .append(" · keepalive ").append(warpKeepalive())
+                .append(" · маскировка ").append(warpMasking() ? "вкл" : "выкл");
+        if (warpMasking()) {
+            s.append(" (Jc ").append(sp.getInt("warp_jc", 6))
+                    .append(", обманок ").append(sp.getInt("warp_decoys", 5))
+                    .append(", разброс ").append(sp.getInt("warp_jitter", 20)).append("%");
+            StringBuilder mix = new StringBuilder();
+            if (sp.getBoolean("warp_fq", true)) mix.append("QUIC/");
+            if (sp.getBoolean("warp_ft", true)) mix.append("TLS/");
+            if (sp.getBoolean("warp_fd", true)) mix.append("DNS/");
+            if (sp.getBoolean("warp_fike", true)) mix.append("IKE/");
+            if (sp.getBoolean("warp_fstun", true)) mix.append("STUN/");
+            if (sp.getBoolean("warp_fdtls", false)) mix.append("DTLS/");
+            if (sp.getBoolean("warp_fntp", false)) mix.append("NTP/");
+            if (mix.length() > 0) {
+                mix.setLength(mix.length() - 1);
+                s.append(", ").append(mix);
+            }
+            if (sp.getBoolean("warp_aggr", false)) s.append(", агрессив");
+            if (sp.getBoolean("warp_rhost", true)) s.append(", ротация IP");
+            if (sp.getBoolean("warp_shuf", true)) s.append(", мешать обманки");
+            if (sp.getBoolean("warp_sni", true)) s.append(", SNI");
+            s.append(")");
+        }
+        s.append(" · DNS ").append(warpDns());
+        warpParamsSummary.setText(s.toString());
     }
 
     private interface ParamPick {
@@ -1587,6 +1663,21 @@ public class MainActivity extends Activity {
         final int[] ka = {warpKeepalive()};
         final boolean[] mask = {warpMasking()};
         final String[] dns = {warpDns()};
+        final int[] jc = {sp.getInt("warp_jc", 6)};
+        final int[] dec = {sp.getInt("warp_decoys", 5)};
+        final int[] jit = {sp.getInt("warp_jitter", 20)};
+        final boolean[] fq = {sp.getBoolean("warp_fq", true)};
+        final boolean[] ft = {sp.getBoolean("warp_ft", true)};
+        final boolean[] fd = {sp.getBoolean("warp_fd", true)};
+        final boolean[] fike = {sp.getBoolean("warp_fike", true)};
+        final boolean[] fstun = {sp.getBoolean("warp_fstun", true)};
+        final boolean[] fdtls = {sp.getBoolean("warp_fdtls", false)};
+        final boolean[] fntp = {sp.getBoolean("warp_fntp", false)};
+        final boolean[] aggr = {sp.getBoolean("warp_aggr", false)};
+        final boolean[] mtuAuto = {sp.getBoolean("warp_mtuauto", false)};
+        final boolean[] rhost = {sp.getBoolean("warp_rhost", true)};
+        final boolean[] shuf = {sp.getBoolean("warp_shuf", true)};
+        final boolean[] sni = {sp.getBoolean("warp_sni", true)};
 
         LinearLayout box = new LinearLayout(this);
         box.setOrientation(LinearLayout.VERTICAL);
@@ -1596,8 +1687,10 @@ public class MainActivity extends Activity {
         note.setText("WARP — anycast: страна влияет только на метку конфига. "
                 + "MTU 1280 — стабильнее, 1360 — быстрее, 1420 — риск фрагментации. "
                 + "keepalive 25 держит NAT открытым. Маскировка = AmneziaWG-обманки "
-                + "(QUIC/TLS-пакеты, рандомный мусор) + перебор портов 443/500/4500/53 "
-                + "и anycast-IP при блоке.");
+                + "(QUIC/TLS/DNS-пакеты + рандомный мусор) + перебор портов 443/500/4500/53. "
+                + "Jc — сколько мусорных пакетов идёт перед handshake; обманки I — "
+                + "сколько спец-пакетов слать; разброс J — на сколько % «пляшут» размеры. "
+                + "Агрессивный режим льёт больше мусора (заметнее в логах провайдера).");
         note.setTextSize(10);
         note.setTypeface(Typeface.MONOSPACE);
         note.setTextColor(Color.parseColor("#FF7A9098"));
@@ -1611,6 +1704,36 @@ public class MainActivity extends Activity {
                 String.valueOf(ka[0]), v -> ka[0] = parseIntSafe(v, WarpRegistrar.DEFAULT_KEEPALIVE));
         addParamRow(box, "МАСКИРОВКА DPI", new String[]{"вкл", "выкл"},
                 mask[0] ? "вкл" : "выкл", v -> mask[0] = "вкл".equals(v));
+        addParamRow(box, "МУСОР Jc (ПАКЕТОВ)", new String[]{"4", "6", "8", "12"},
+                String.valueOf(jc[0]), v -> jc[0] = parseIntSafe(v, 6));
+        addParamRow(box, "ОБМАНОК I (2..5)", new String[]{"2", "3", "4", "5"},
+                String.valueOf(dec[0]), v -> dec[0] = parseIntSafe(v, 5));
+        addParamRow(box, "РАЗБРОС J, %", new String[]{"0", "10", "20", "35", "50"},
+                String.valueOf(jit[0]), v -> jit[0] = parseIntSafe(v, 20));
+        addParamRow(box, "QUIC-ОБМАНКА", new String[]{"вкл", "выкл"},
+                fq[0] ? "вкл" : "выкл", v -> fq[0] = "вкл".equals(v));
+        addParamRow(box, "TLS-ОБМАНКА", new String[]{"вкл", "выкл"},
+                ft[0] ? "вкл" : "выкл", v -> ft[0] = "вкл".equals(v));
+        addParamRow(box, "TLS С ЖИВЫМ SNI (правдоподобнее)", new String[]{"вкл", "выкл"},
+                sni[0] ? "вкл" : "выкл", v -> sni[0] = "вкл".equals(v));
+        addParamRow(box, "МЕШАТЬ ПОРЯДОК ОБМАНОК", new String[]{"вкл", "выкл"},
+                shuf[0] ? "вкл" : "выкл", v -> shuf[0] = "вкл".equals(v));
+        addParamRow(box, "DNS-ОБМАНКА", new String[]{"вкл", "выкл"},
+                fd[0] ? "вкл" : "выкл", v -> fd[0] = "вкл".equals(v));
+        addParamRow(box, "IKE/IPsec-ОБМАНКА (порт 500)", new String[]{"вкл", "выкл"},
+                fike[0] ? "вкл" : "выкл", v -> fike[0] = "вкл".equals(v));
+        addParamRow(box, "STUN-ОБМАНКА (звонки/WebRTC)", new String[]{"вкл", "выкл"},
+                fstun[0] ? "вкл" : "выкл", v -> fstun[0] = "вкл".equals(v));
+        addParamRow(box, "DTLS-ОБМАНКА (медиа)", new String[]{"вкл", "выкл"},
+                fdtls[0] ? "вкл" : "выкл", v -> fdtls[0] = "вкл".equals(v));
+        addParamRow(box, "NTP-ОБМАНКА (порт 123, живёт дольше всех)", new String[]{"вкл", "выкл"},
+                fntp[0] ? "вкл" : "выкл", v -> fntp[0] = "вкл".equals(v));
+        addParamRow(box, "АГРЕССИВНЫЙ РЕЖИМ", new String[]{"вкл", "выкл"},
+                aggr[0] ? "вкл" : "выкл", v -> aggr[0] = "вкл".equals(v));
+        addParamRow(box, "MTU АВТО (1280/1360/1420)", new String[]{"вкл", "выкл"},
+                mtuAuto[0] ? "вкл" : "выкл", v -> mtuAuto[0] = "вкл".equals(v));
+        addParamRow(box, "РОТАЦИЯ ANYCAST-IP", new String[]{"вкл", "выкл"},
+                rhost[0] ? "вкл" : "выкл", v -> rhost[0] = "вкл".equals(v));
         addParamRow(box, "DNS", new String[]{"1.1.1.1, 1.0.0.1", "8.8.8.8, 8.8.4.4", "1.1.1.1"},
                 dns[0], v -> dns[0] = v);
 
@@ -1624,6 +1747,21 @@ public class MainActivity extends Activity {
                             .putInt("warp_port", port[0])
                             .putInt("warp_keepalive", ka[0])
                             .putBoolean("warp_mask", mask[0])
+                            .putInt("warp_jc", jc[0])
+                            .putInt("warp_decoys", dec[0])
+                            .putInt("warp_jitter", jit[0])
+                            .putBoolean("warp_fq", fq[0])
+                            .putBoolean("warp_ft", ft[0])
+                            .putBoolean("warp_fd", fd[0])
+                            .putBoolean("warp_fike", fike[0])
+                            .putBoolean("warp_fstun", fstun[0])
+                            .putBoolean("warp_fdtls", fdtls[0])
+                            .putBoolean("warp_fntp", fntp[0])
+                            .putBoolean("warp_aggr", aggr[0])
+                            .putBoolean("warp_mtuauto", mtuAuto[0])
+                            .putBoolean("warp_rhost", rhost[0])
+                            .putBoolean("warp_shuf", shuf[0])
+                            .putBoolean("warp_sni", sni[0])
                             .putString("warp_dns", dns[0])
                             .apply();
                     updateWarpParamsSummary();
@@ -1901,6 +2039,8 @@ public class MainActivity extends Activity {
         final int ka = warpKeepalive();
         final boolean mask = warpMasking();
         final String dns = warpDns();
+        final WarpRegistrar.MaskOpts mo =
+                WarpRegistrar.MaskOpts.fromPrefs(getSharedPreferences(PREFS, MODE_PRIVATE));
         warpStatus.setText("собираю WARP · " + countryFlag(want) + " "
                 + warpCountryName(want) + " · MTU " + mtu + " · порт " + port + "...");
         new Thread(() -> {
@@ -1912,7 +2052,8 @@ public class MainActivity extends Activity {
                     template = readAsset("warp_test.conf");
                 } catch (Throwable ignored) {
                 }
-                cfg = WarpRegistrar.register(mtu, port, dns, ka, template, mask);
+                cfg = WarpRegistrar.register(mtu, port, dns, ka, template, mask, mo,
+                        getSharedPreferences(PREFS, MODE_PRIVATE));
             } catch (Throwable t) {
                 err = t.getMessage() == null ? t.toString() : t.getMessage();
             }
@@ -1994,8 +2135,12 @@ public class MainActivity extends Activity {
 
     private void toggle() {
         // «Подключение…» тоже гасим: иначе повторный тап во время нативного
-        // start просто запускал ещё одну сессию поверх зависшей
-        if (vpnOn() || connecting) {
+        // start просто запускал ещё одну сессию поверх зависшей.
+        // wantOn — то, что пользователь уже нажал «подключить»: по нему тап
+        // ВСЕГДА отменяет, даже если UI успел потерять connecting/статистику
+        // (сервис завис в нативном start) — раньше это выглядело как вечное
+        // «Подключение…», которое нельзя отменить.
+        if (wantOn || vpnOn() || connecting) {
             stopAll();
             return;
         }
@@ -2097,6 +2242,19 @@ public class MainActivity extends Activity {
         }
     }
 
+    /** То же для WARP: нативный awgTurnOn на мёртвом endpoint'е может висеть
+     *  минутами под nativeLock — обычный ACTION_STOP его не прервёт, поэтому
+     *  снимаем процесс :warp. */
+    private void abortWarp() {
+        try {
+            Intent i = new Intent(this, WarpTunnelService.class);
+            i.setAction(WarpTunnelService.ACTION_ABORT);
+            startService(i);
+        } catch (Throwable t) {
+            try { stopService(new Intent(this, WarpTunnelService.class)); } catch (Throwable ignored) { }
+        }
+    }
+
     private boolean ensureVpnPermission() {
         Intent prep = VpnService.prepare(this);
         if (prep != null) {
@@ -2160,6 +2318,9 @@ public class MainActivity extends Activity {
     }
 
     private void stopAll() {
+        // если WARP ещё «подключается», нативный awgTurnOn мог зависнуть под
+        // nativeLock: обычный ACTION_STOP его не прервёт — снимаем процесс :warp
+        if (connecting && warpMode) abortWarp();
         // stopService() не вызывает onDestroy у VpnService, пока систему держит
         // bind (VPN поднят): туннель и уведомление остаются жить, а статистика
         // продолжает приходить — UI снова показывает «Подключено». Настоящая
@@ -2184,6 +2345,7 @@ public class MainActivity extends Activity {
         warpMode = false;
         lastDetail = "";
         lastNode = "";
+        if (killSwitch != null) killSwitch.deactivate();
         resetStats();
         appendLog("остановка...");
         refreshStatus();
@@ -2407,7 +2569,7 @@ public class MainActivity extends Activity {
     }
 
     private int dp(int v) {
-        return Math.round(getResources().getDisplayMetrics().density * v);
+        return Math.round(displayDensity * v);
     }
 
     private boolean startFg(Intent i) {
@@ -2464,8 +2626,7 @@ public class MainActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
-        if (brandGlow != null && !brandGlow.isStarted()) brandGlow.start();
-        if (currentTab == TAB_VPN) startIdlePulse();
+        if (animMgr != null) { animMgr.startAmbient(); if (currentTab == TAB_VPN) animMgr.startIdlePulse(); }
         // тикер сессии не должен крутиться в фоне: только на экране
         ui.removeCallbacks(sessionTicker);
         ui.postDelayed(sessionTicker, 1000L);
@@ -2477,15 +2638,7 @@ public class MainActivity extends Activity {
 
     @Override
     protected void onPause() {
-        if (ringPulse != null) ringPulse.cancel();
-        if (statusPulse != null) statusPulse.cancel();
-        if (brandGlow != null) brandGlow.cancel();
-        stopIdlePulse();
-        if (orbitRing != null) orbitRing.setActive(false);
-        if (neonEdge != null) neonEdge.setActive(false);
-        if (connectRing != null) connectRing.setState(ConnectRingView.IDLE);
-        ambientRunning = false;
-        resetAmbientViews();
+        if (animMgr != null) animMgr.cancelAll();
         ui.removeCallbacks(sessionTicker);
         ui.removeCallbacks(autoPing);
         super.onPause();
@@ -2497,10 +2650,7 @@ public class MainActivity extends Activity {
             unregisterReceiver(receiver);
         } catch (Throwable ignored) {
         }
-        if (ringPulse != null) ringPulse.cancel();
-        if (statusPulse != null) statusPulse.cancel();
-        if (brandGlow != null) brandGlow.cancel();
-        if (idlePulse != null) idlePulse.cancel();
+        if (animMgr != null) animMgr.cancelAll();
         ui.removeCallbacks(sessionTicker);
         ui.removeCallbacks(autoPing);
         ui.removeCallbacks(watchdog);

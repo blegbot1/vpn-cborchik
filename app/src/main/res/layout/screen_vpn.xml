@@ -217,6 +217,21 @@
                     android:layout_marginTop="4dp" />
             </LinearLayout>
 
+            <TextView
+                android:id="@+id/split_toggle"
+                android:layout_width="match_parent"
+                android:layout_height="36dp"
+                android:layout_marginTop="10dp"
+                android:background="@drawable/chip_status_on"
+                android:clickable="true"
+                android:focusable="true"
+                android:fontFamily="monospace"
+                android:gravity="center"
+                android:text="УМНЫЙ ТУННЕЛЬ · ЗАБЛОКИРОВАННЫЕ"
+                android:textColor="#ff7cffe2"
+                android:textSize="10sp"
+                android:textStyle="bold" />
+
             <View
                 android:layout_width="match_parent"
                 android:layout_height="1dp"

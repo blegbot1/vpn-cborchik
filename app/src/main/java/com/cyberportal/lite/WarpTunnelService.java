@@ -4,12 +4,14 @@ import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
+import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.net.ConnectivityManager;
 import android.net.Network;
 import android.net.VpnService;
 import android.os.Build;
+import android.os.PowerManager;
 import android.os.ParcelFileDescriptor;
 
 import org.amnezia.awg.GoBackend;
@@ -25,6 +27,8 @@ public class WarpTunnelService extends VpnService {
 
     public static final String ACTION_START = "com.cyberportal.lite.WARP_START";
     public static final String ACTION_STOP = "com.cyberportal.lite.WARP_STOP";
+    /** аварийный сброс: убивает процесс, если нативный start завис и держит tun. */
+    public static final String ACTION_ABORT = "com.cyberportal.lite.WARP_ABORT";
     public static final String EXTRA_RAW = "raw";
 
     private static final String TAG = "CPLite/Warp";
@@ -48,6 +52,8 @@ public class WarpTunnelService extends VpnService {
     private static volatile String lastGoodHost = "";
     /** отпечаток конфига, к которому относятся lastGoodHost/lastGoodPort. */
     private static volatile int lastGoodSig = 0;
+    /** WakeLock: держит CPU пробуждённым, пока туннель поднят, иначе Doze убьёт соединение. */
+    private static PowerManager.WakeLock wakeLock;
     /**
      * Anycast-IP Cloudflare WARP. Если домен/DNS режут или конкретный IP
      * заблокирован — перебираем напрямую, не полагаясь на резолв.
@@ -57,8 +63,11 @@ public class WarpTunnelService extends VpnService {
             "162.159.193.1", "162.159.193.2", "162.159.195.1",
             "188.114.96.1", "188.114.97.1", "188.114.98.1", "188.114.99.1"
     };
-    /** бюджет перебора endpoint'ов в одной попытке подключения, мс. */
-    private static final long CONNECT_BUDGET_MS = 58000L;
+    /** бюджет перебора endpoint'ов в одной попытке подключения, мс.
+     *  Пока идёт перебор, tun уже поднят на 0.0.0.0/0 и трафик чёрной дырой
+     *  уходит в мёртвый туннель — поэтому держим окно коротким, чтобы
+     *  «неудачное подключение» не отбирало интернет надолго. */
+    private static final long CONNECT_BUDGET_MS = 40000L;
 
     private Thread worker;
     private volatile int handle = -1;
@@ -113,6 +122,22 @@ public class WarpTunnelService extends VpnService {
     public int onStartCommand(Intent intent, int flags, int startId) {
         String action = intent == null ? null : intent.getAction();
         SharedPreferences sp = getSharedPreferences(PREFS, MODE_PRIVATE);
+
+        if (ACTION_ABORT.equals(action)) {
+            AppLog.w(TAG, "abort: kill warp process");
+            // забываем конфиг: после killProcess система не должна поднять
+            // сервис обратно на том же (возможно зависшем) endpoint'е
+            sp.edit().putBoolean(KEY_WANT, false).remove(KEY_RAW).apply();
+            running = false;
+            monitorStop = true;
+            myGen = 0;
+            handle = -1;
+            try { stopForeground(STOP_FOREGROUND_REMOVE); } catch (Throwable ignored) { }
+            stopSelf();
+            // единственный способ прервать нативный awgTurnOn, зажавший nativeLock
+            android.os.Process.killProcess(android.os.Process.myPid());
+            return START_NOT_STICKY;
+        }
 
         if (ACTION_STOP.equals(action)) {
             // явный стоп: забываем конфиг, иначе система поднимет сервис обратно
@@ -250,7 +275,11 @@ public class WarpTunnelService extends VpnService {
             byte[] reserved = reservedBytes(cfg.raw);
             boolean useRelay = reserved != null && !isZeroReserved(reserved);
             boolean cfCfg = isCloudflare(base, endpointHost(base));
-            java.util.List<String[]> attempts = candidateEndpoints(base, raw.hashCode());
+            // настройки DPI-маскировки из UI (обманки I, jitter, агрессив, ротация IP)
+            WarpRegistrar.MaskOpts maskOpts = WarpRegistrar.MaskOpts.fromPrefs(
+                    getSharedPreferences("cyberportal_lite", MODE_PRIVATE));
+            java.util.List<String[]> attempts =
+                    candidateEndpoints(base, raw.hashCode(), maskOpts.rotateHost);
             long deadline = System.currentTimeMillis() + CONNECT_BUDGET_MS;
             int good = -1;
             String lastErr = "нет ответа от сервера (handshake)";
@@ -282,7 +311,10 @@ public class WarpTunnelService extends VpnService {
                     ini = withEndpoint(base, host, port);
                 }
                 ini = stripReserved(ini);
-                ini = WarpRegistrar.hardenForDpi(ini, maskingEnabled(), cfCfg);
+                ini = WarpRegistrar.hardenForDpi(ini, maskingEnabled(), cfCfg, maskOpts);
+                if (SplitTunnel.enabled(this)) {
+                    ini = SplitTunnel.rewriteAllowedIps(ini, host);
+                }
                 broadcast("статус: подключение (" + host + ":" + port + ")...");
 
                 Builder b = new Builder();
@@ -303,11 +335,18 @@ public class WarpTunnelService extends VpnService {
                     try { b.addAddress(cidr[0], Integer.parseInt(cidr[1])); }
                     catch (Throwable ignored) { }
                 }
-                for (String route : cfg.allowedIps) {
-                    String[] cidr = splitCidr(route);
-                    if (cidr == null) continue;
-                    try { b.addRoute(cidr[0], Integer.parseInt(cidr[1])); }
-                    catch (Throwable ignored) { }
+                boolean split = SplitTunnel.enabled(this);
+                if (split) {
+                    SplitTunnel.applyRoutes(b, host);
+                    AppLog.i(TAG, "умный туннель: только заблокированные префиксы");
+                } else {
+                    for (String route : cfg.allowedIps) {
+                        String[] cidr = splitCidr(route);
+                        if (cidr == null) continue;
+                        try { b.addRoute(cidr[0], Integer.parseInt(cidr[1])); }
+                        catch (Throwable ignored) { }
+                    }
+                    SplitTunnel.excludeWarpEndpoints(b, WARP_HOSTS);
                 }
                 for (String dns : cfg.dns) {
                     String ip = dns.contains("/") ? dns.substring(0, dns.indexOf('/')) : dns;
@@ -367,6 +406,12 @@ public class WarpTunnelService extends VpnService {
                     try { GoBackend.awgTurnOff(h); } catch (Throwable ignored) { }
                 }
                 if (r != null) r.close();
+                // антибан: пауза перед следующим портом со случайным разбросом —
+                // ровный ритм перебора портов сам по себе выдаёт VPN-клиент
+                if (gen == runGen && !monitorStop) {
+                    try { Thread.sleep(300 + (int) (Math.random() * 700)); }
+                    catch (InterruptedException ignored) { }
+                }
                 if (gen != runGen || monitorStop) throw new IllegalStateException("остановлено");
                 } catch (Throwable e) {
                     // оборвались до публикации relay в поле — закрываем сами,
@@ -401,6 +446,7 @@ public class WarpTunnelService extends VpnService {
                 return;
             }
             running = true;
+            acquireWakeLock();
             updateNotification("подключено");
             broadcast("статус: подключено (warp/amneziawg)");
             startMonitor(good, gen);
@@ -451,12 +497,20 @@ public class WarpTunnelService extends VpnService {
      * всех портах (443/53 реже режут, 2408 часто мёртв), затем другие anycast-IP,
      * чтобы пережить блокировку конкретного адреса/домена.
      */
-    private static java.util.List<String[]> candidateEndpoints(String ini, int sig) {
+    private static java.util.List<String[]> candidateEndpoints(String ini, int sig, boolean rotateHost) {
         java.util.List<String[]> out = new java.util.ArrayList<>();
         String host = endpointHost(ini);
         String cur = endpointPort(ini);
         if (!isCloudflare(ini, host)) {
             out.add(new String[]{host, cur.isEmpty() ? "51820" : cur});
+            return out;
+        }
+        // ротация anycast-IP выключена: доверяем только адресу из конфига
+        if (!rotateHost) {
+            out.add(new String[]{host, "443"});
+            if (!cur.isEmpty()) out.add(new String[]{host, cur});
+            out.add(new String[]{host, "500"});
+            out.add(new String[]{host, "53"});
             return out;
         }
 
@@ -721,8 +775,33 @@ public class WarpTunnelService extends VpnService {
         sendBroadcast(i);
     }
 
+    /** удерживаем CPU пробуждённым, пока туннель жив — иначе Doze убьёт соединение. */
+    private void acquireWakeLock() {
+        if (wakeLock != null) return;
+        try {
+            PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
+            if (pm != null) {
+                wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "CPLite:WarpTunnel");
+                wakeLock.setReferenceCounted(false);
+                wakeLock.acquire(10 * 60 * 1000); // 10 минут максимум, потом自动释放
+                AppLog.i(TAG, "wakelock acquired");
+            }
+        } catch (Throwable t) {
+            AppLog.w(TAG, "wakelock acquire failed: " + t);
+        }
+    }
+
+    private void releaseWakeLock() {
+        if (wakeLock == null) return;
+        try {
+            wakeLock.release();
+        } catch (Throwable ignored) { }
+        wakeLock = null;
+    }
+
     private void stopTunnel() {
         monitorStop = true;
+        releaseWakeLock();
         // отменяем только свою сессию: если сервис уже пересоздан и живёт новый
         // запуск, старый onDestroy не имеет права его убивать
         long mine = myGen;

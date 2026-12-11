@@ -4,10 +4,12 @@ import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
+import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.net.VpnService;
 import android.os.Build;
+import android.os.PowerManager;
 import android.os.ParcelFileDescriptor;
 
 import java.io.File;
@@ -62,6 +64,8 @@ public class EngineVpnService extends VpnService {
     private static volatile boolean running;
     private static volatile String lastStatus = "";
     private static volatile int socksPort = -1;
+    /** WakeLock: держит CPU пробуждённым, пока туннель поднят, иначе Doze убьёт соединение. */
+    private static PowerManager.WakeLock wakeLock;
 
     private ParcelFileDescriptor tun;
     /** какой сессии принадлежит tun: старый worker не должен закрыть новый туннель */
@@ -229,12 +233,18 @@ public class EngineVpnService extends VpnService {
             b.setBlocking(false);
             b.setMtu(MTU);
             b.addAddress(TUN_ADDR, TUN_PREFIX);
-            b.addRoute("0.0.0.0", 0);
             b.addDnsServer("198.18.0.2");
             b.addDnsServer("1.1.1.1");
             b.addAddress(TUN_ADDR6, TUN_PREFIX6);
-            b.addRoute("::", 0);
             b.addDnsServer("2606:4700:4700::1111");
+            boolean split = SplitTunnel.enabled(this);
+            if (split) {
+                SplitTunnel.applyRoutes(b, null);
+                AppLog.i(TAG, "умный туннель: только заблокированные префиксы");
+            } else {
+                b.addRoute("0.0.0.0", 0);
+                b.addRoute("::", 0);
+            }
             try {
                 b.addDisallowedApplication(getPackageName());
             } catch (Exception ignored) {
@@ -337,6 +347,7 @@ public class EngineVpnService extends VpnService {
 
             socksPort = port;
             running = true;
+            acquireWakeLock();
             updateNotification("подключено");
             broadcast("статус: подключено (vpn-cborchik, порт " + port + ")");
             AppLog.i(TAG, "connected via socks " + port);
@@ -487,12 +498,37 @@ public class EngineVpnService extends VpnService {
         return s.toString();
     }
 
+    /** удерживаем CPU пробуждённым, пока туннель жив — иначе Doze убьёт соединение. */
+    private void acquireWakeLock() {
+        if (wakeLock != null) return;
+        try {
+            PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
+            if (pm != null) {
+                wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "CPLite:EngineTunnel");
+                wakeLock.setReferenceCounted(false);
+                wakeLock.acquire(10 * 60 * 1000);
+                AppLog.i(TAG, "wakelock acquired");
+            }
+        } catch (Throwable t) {
+            AppLog.w(TAG, "wakelock acquire failed: " + t);
+        }
+    }
+
+    private void releaseWakeLock() {
+        if (wakeLock == null) return;
+        try {
+            wakeLock.release();
+        } catch (Throwable ignored) { }
+        wakeLock = null;
+    }
+
     private void markStopFlags() {
         stopRequested = true;
         statsStop = true;
         running = false;
         starting = false;
         socksPort = -1;
+        releaseWakeLock();
     }
 
     private void stopAll(int gen, boolean silent) {
