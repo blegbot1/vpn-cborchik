@@ -22,7 +22,9 @@ public final class WarpConfig {
     }
 
     public static WarpConfig parse(String input) {
-        if (input == null) throw new IllegalArgumentException("пустой конфиг");
+        if (input == null || input.trim().isEmpty()) {
+            throw new IllegalArgumentException("конфиг пустой — nothing to connect");
+        }
         String raw = input.replace("\r\n", "\n").trim();
         // поддержка wg:// / wireguard:// ссылки с инлайн-конфигом
         if (raw.toLowerCase(Locale.ROOT).startsWith("wg://")
@@ -32,13 +34,16 @@ public final class WarpConfig {
         }
         String low = raw.toLowerCase(Locale.ROOT);
         if (!low.contains("[interface]")) {
-            throw new IllegalArgumentException("это не WireGuard/WARP конфиг (нет [Interface])");
+            throw new IllegalArgumentException("битый конфиг: нет секции [Interface]");
         }
         if (!low.contains("[peer]")) {
-            throw new IllegalArgumentException("в конфиге нет [Peer]");
+            throw new IllegalArgumentException("битый конфиг: нет секции [Peer]");
         }
         WarpConfig c = new WarpConfig(raw);
         String section = "";
+        boolean hasPrivateKey = false;
+        boolean hasPublicKey = false;
+        boolean hasEndpoint = false;
         for (String line : raw.split("\n")) {
             String t = line.trim();
             if (t.isEmpty() || t.startsWith("#") || t.startsWith(";")) continue;
@@ -48,20 +53,29 @@ public final class WarpConfig {
             String key = t.substring(0, eq).trim().toLowerCase(Locale.ROOT).replace(" ", "");
             String val = t.substring(eq + 1).trim();
             if (section.startsWith("[interface")) {
+                if (key.equals("privatekey")) hasPrivateKey = true;
                 if (key.equals("address")) addAll(c.addresses, val);
                 else if (key.equals("dns")) addAll(c.dns, val);
                 else if (key.equals("mtu")) {
                     try {
                         int m = Integer.parseInt(val.trim());
-                        // вне разумных границ TUN не поднимется или будет резать пакеты
                         if (m >= 576 && m <= 9000) c.mtu = m;
                     } catch (Exception ignored) { }
                 }
             } else if (section.startsWith("[peer")) {
+                if (key.equals("publickey")) hasPublicKey = true;
+                if (key.equals("endpoint")) hasEndpoint = true;
                 if (key.equals("allowedips")) addAll(c.allowedIps, val);
             }
         }
-        if (c.addresses.isEmpty()) throw new IllegalArgumentException("нет Address в [Interface]");
+        if (!hasPrivateKey) throw new IllegalArgumentException("битый конфиг: нет PrivateKey в [Interface]");
+        if (!hasPublicKey) throw new IllegalArgumentException("битый конфиг: нет PublicKey в [Peer]");
+        if (!hasEndpoint) throw new IllegalArgumentException("битый конфиг: нет Endpoint в [Peer]");
+        if (c.addresses.isEmpty()) throw new IllegalArgumentException("битый конфиг: нет Address в [Interface]");
+        if (c.dns.isEmpty()) {
+            c.dns.add("1.1.1.1");
+            c.dns.add("1.0.0.1");
+        }
         if (c.allowedIps.isEmpty()) {
             c.allowedIps.add("0.0.0.0/0");
             c.allowedIps.add("::/0");

@@ -1,5 +1,7 @@
 package com.cyberportal.lite;
 
+import android.content.SharedPreferences;
+
 import org.json.JSONArray;
 import org.json.JSONObject;
 
@@ -62,6 +64,75 @@ public final class WarpRegistrar {
     public static final int DEFAULT_KEEPALIVE = 25;
     public static final String DEFAULT_DNS = "1.1.1.1, 1.0.0.1";
 
+    public static final int[] MTU_POOL = {1280, 1360, 1420};
+
+    /**
+     * Настройки DPI-маскировки AmneziaWG. Параметры читаются из prefs UI и
+     * передаются и в генератор, и в переупаковщик импортированных конфигов —
+     * так состав обманок одинаков для любого WARP-конфига.
+     */
+    public static final class MaskOpts {
+        public int jc = 6;
+        public int jmin = 50;
+        public int jmax = 400;
+        public int jitter = 20;
+        public int decoys = 5;
+        public boolean fakeQuic = true;
+        public boolean fakeTls = true;
+        public boolean fakeDns = true;
+        /** IKEv2/IPsec (UDP/500) — родной протокол для порта WARP; DPI видит VPN-шум. */
+        public boolean fakeIke = true;
+        /** STUN (WebRTC/голосовые звонки) — UDP, который провайдеры почти не трогают. */
+        public boolean fakeStun = true;
+        /** DTLS ClientHello (медиа-трафик WebRTC/SRTP). */
+        public boolean fakeDtls = false;
+        /** NTP-запрос (UDP/123) — крошечный пакет, который режут в последнюю очередь. */
+        public boolean fakeNtp = false;
+        public boolean aggressive = false;
+        public boolean mtuAuto = false;
+        /** перебирать anycast-IP Cloudflare, если конкретный адрес заблокирован */
+        public boolean rotateHost = true;
+        /** антибан: мешать порядок обманок между коннектами — первая всегда одна
+         *  и та же = устойчивый фингерпринт для DPI. */
+        public boolean shuffleDecoys = true;
+        /** антибан: подставлять в TLS-обманку живой SNI из пула популярных хостов. */
+        public boolean randomSni = true;
+
+        public static MaskOpts fromPrefs(SharedPreferences sp) {
+            MaskOpts o = new MaskOpts();
+            if (sp == null) return o;
+            o.jc = clamp(sp.getInt("warp_jc", 6), 1, 64);
+            o.jmin = clamp(sp.getInt("warp_jmin", 50), 1, 1200);
+            o.jmax = clamp(sp.getInt("warp_jmax", 400), o.jmin + 10, 1500);
+            o.jitter = clamp(sp.getInt("warp_jitter", 20), 0, 100);
+            o.decoys = clamp(sp.getInt("warp_decoys", 5), 2, 5);
+            o.fakeQuic = sp.getBoolean("warp_fq", true);
+            o.fakeTls = sp.getBoolean("warp_ft", true);
+            o.fakeDns = sp.getBoolean("warp_fd", true);
+            o.fakeIke = sp.getBoolean("warp_fike", true);
+            o.fakeStun = sp.getBoolean("warp_fstun", true);
+            o.fakeDtls = sp.getBoolean("warp_fdtls", false);
+            o.fakeNtp = sp.getBoolean("warp_fntp", false);
+            o.aggressive = sp.getBoolean("warp_aggr", false);
+            o.mtuAuto = sp.getBoolean("warp_mtuauto", false);
+            o.rotateHost = sp.getBoolean("warp_rhost", true);
+            o.shuffleDecoys = sp.getBoolean("warp_shuf", true);
+            o.randomSni = sp.getBoolean("warp_sni", true);
+            return o;
+        }
+    }
+
+    private static int clamp(int v, int lo, int hi) {
+        return v < lo ? lo : (v > hi ? hi : v);
+    }
+
+    /** base ± base*pct/100, зажатое в [lo, hi]. */
+    private static int spread(int baseVal, int pct, int lo, int hi) {
+        int span = baseVal * pct / 100;
+        int v = span <= 0 ? baseVal : baseVal - span + RNG.nextInt(span * 2 + 1);
+        return clamp(v, lo, hi);
+    }
+
     public static String register() throws Exception {
         return register(DEFAULT_MTU, DEFAULT_PORT, DEFAULT_DNS, DEFAULT_KEEPALIVE, null, false);
     }
@@ -81,7 +152,20 @@ public final class WarpRegistrar {
      */
     public static String register(int mtu, int port, String dns, int keepalive,
                                   String template, boolean masking) throws Exception {
+        return register(mtu, port, dns, keepalive, template, masking, null);
+    }
+
+    public static String register(int mtu, int port, String dns, int keepalive,
+                                  String template, boolean masking, MaskOpts opts) throws Exception {
+        return register(mtu, port, dns, keepalive, template, masking, opts, null);
+    }
+
+    public static String register(int mtu, int port, String dns, int keepalive,
+                                  String template, boolean masking, MaskOpts opts,
+                                  android.content.SharedPreferences sp) throws Exception {
+        MaskOpts o = opts == null ? new MaskOpts() : opts;
         int safeMtu = mtu >= 576 && mtu <= 9000 ? mtu : DEFAULT_MTU;
+        if (o.mtuAuto) safeMtu = MTU_POOL[RNG.nextInt(MTU_POOL.length)];
         int safePort = port > 0 && port < 65536 ? port : DEFAULT_PORT;
         int safeKa = keepalive < 0 ? DEFAULT_KEEPALIVE : Math.min(keepalive, 3600);
         String safeDns = dns == null || dns.trim().isEmpty() ? DEFAULT_DNS : dns.trim();
@@ -93,10 +177,26 @@ public final class WarpRegistrar {
         String endpointHost = DEFAULT_ENDPOINT_HOST;
         boolean cloud = false;
 
+        // --- backoff: если подряд несколько неудач — не долбимся в API,
+        // сразу идём в офлайн-шаблон, экономим время и трафик пользователя.
+        boolean useCloud = true;
+        if (sp != null) {
+            int fails = sp.getInt("warp_reg_fail_count", 0);
+            long lastFail = sp.getLong("warp_reg_last_fail_time", 0);
+            if (fails >= 3) {
+                long backoffMs = 30000L * fails; // 30с, 60с, 90с…
+                if (System.currentTimeMillis() - lastFail < backoffMs) {
+                    useCloud = false;
+                }
+            }
+        }
+
         CloudResult cr = null;
-        try {
-            cr = tryCloudflare(safeMtu);
-        } catch (Throwable ignore) {
+        if (useCloud) {
+            try {
+                cr = tryCloudflare(safeMtu);
+            } catch (Throwable ignore) {
+            }
         }
         if (cr != null) {
             priv = cr.privateKey;
@@ -105,6 +205,17 @@ public final class WarpRegistrar {
             reserved = cr.reserved;
             endpointHost = cr.endpointHost;
             cloud = true;
+            // успех — сбрасываем счётчик неудач
+            if (sp != null) {
+                sp.edit().putInt("warp_reg_fail_count", 0).apply();
+            }
+        } else if (useCloud && sp != null) {
+            // неудача — увеличиваем счётчик и фиксируем время
+            int fails = sp.getInt("warp_reg_fail_count", 0) + 1;
+            sp.edit()
+                    .putInt("warp_reg_fail_count", fails)
+                    .putLong("warp_reg_last_fail_time", System.currentTimeMillis())
+                    .apply();
         }
 
         // офлайн-шаблон: берём его ключ/адрес/пира, если регистрация не прошла
@@ -125,7 +236,7 @@ public final class WarpRegistrar {
             }
         }
 
-        List<String> awg = buildAwg(tpl, masking);
+        List<String> awg = buildAwg(masking, o);
 
         StringBuilder sb = new StringBuilder();
         sb.append("[Interface]\n");
@@ -253,12 +364,13 @@ public final class WarpRegistrar {
      *   I1..I5       — «спец-пакеты» под чужой протокол (QUIC/TLS/DNS/шум).
      * DPI видит случайный UDP-поток, а не сигнатуру WireGuard.
      *
-     * Jc/Jmin/Jmax и часть I-пакетов рандомизируются на каждую генерацию:
-     * фиксированные размеры — это готовый фингерпринт, по нему и банят.
+     * Jc/Jmin/Jmax и все I-пакеты генерируются заново на каждую сборку
+     * конфига: фиксированные байты — это готовый фингерпринт, по нему и банят.
      */
-    private static List<String> buildAwg(String template, boolean masking) {
+    private static List<String> buildAwg(boolean masking, MaskOpts o) {
         List<String> out = new ArrayList<>();
         if (!masking) return out; // обычный WireGuard
+        if (o == null) o = new MaskOpts();
 
         // для Cloudflare всегда стандартные типы сообщений и нулевые паддинги
         out.add("S1 = 0");
@@ -270,22 +382,43 @@ public final class WarpRegistrar {
         out.add("H3 = 3");
         out.add("H4 = 4");
 
-        int jmin = 48 + RNG.nextInt(73);              // 48..120
-        int jmax = jmin + 300 + RNG.nextInt(501);     // jmin+300..jmin+800
-        out.add("Jc = " + (4 + RNG.nextInt(9)));      // 4..12 мусорных пакетов
+        // J-параметры «пляшут» вокруг базы на jitter%: фиксированные размеры —
+        // это готовый фингерпринт, по нему DPI и ловит.
+        int jc = clamp(o.jc + RNG.nextInt(3) - 1, 1, 64);
+        int jmin = spread(o.jmin, o.jitter, 1, 1200);
+        int jmax = clamp(spread(o.jmax, o.jitter, jmin + 10, 1500), jmin + 10, 1500);
+        if (o.aggressive) jc = clamp(jc + 4 + RNG.nextInt(8), 1, 64);
+        out.add("Jc = " + jc);
         out.add("Jmin = " + jmin);
         out.add("Jmax = " + jmax);
 
-        // I1 (QUIC Initial) и I2/I4 (TLS/DNS-подобные) — структурные маски из
-        // шаблона, они реально похожи на чужой протокол. I3/I5 рандомизируем.
-        String i1 = template == null ? "" : field(template, "I1");
-        String i2 = template == null ? "" : field(template, "I2");
-        String i4 = template == null ? "" : field(template, "I4");
-        out.add("I1 = " + (i1.isEmpty() ? quicLikeInitial() : i1));
-        out.add("I2 = " + (i2.isEmpty() ? tlsLikeHello() : i2));
-        out.add("I3 = <b 0x" + hex(12 + RNG.nextInt(20)) + ">");
-        out.add("I4 = " + (i4.isEmpty() ? dnsLikeQuery() : i4));
-        out.add("I5 = <r " + (6 + RNG.nextInt(22)) + ">");
+        // состав обманок: под чужой протокол + чистый шум; число задаёт пользователь.
+        // Ключи I1..In обязаны идти подряд — поэтому нумеруем по порядку.
+        // protokol-like обманки идут первыми: если пользователь включил их, они
+        // должны попасть в окно I1..I5 (движок знает ровно пять слотов I).
+        List<String> decoys = new ArrayList<>();
+        if (o.fakeQuic) decoys.add(quicLikeInitial());
+        if (o.fakeTls) decoys.add(tlsLikeHello(o.randomSni));
+        if (o.fakeIke) decoys.add(ikeLikeInit());
+        if (o.fakeStun) decoys.add(stunLikeBind());
+        if (o.fakeDtls) decoys.add(dtlsLikeHello());
+        if (o.fakeDns) decoys.add(dnsLikeQuery());
+        if (o.fakeNtp) decoys.add(ntpLikeQuery());
+        // антибан: порядок протоколов мешаем — иначе первой всегда летит одна и
+        // та же обманка, и это снова устойчивый фингерпринт для DPI
+        if (o.shuffleDecoys) {
+            for (int i = decoys.size() - 1; i > 0; i--) {
+                int j = RNG.nextInt(i + 1);
+                String tmp = decoys.get(i);
+                decoys.set(i, decoys.get(j));
+                decoys.set(j, tmp);
+            }
+        }
+        decoys.add("<b 0x" + hex(12 + RNG.nextInt(20)) + ">");
+        decoys.add("<r " + (6 + RNG.nextInt(22)) + ">");
+        // AmneziaWG знает ровно I1..I5 — больше пяти не поставить
+        int n = clamp(o.decoys, 2, Math.min(decoys.size(), 5));
+        for (int i = 0; i < n; i++) out.add("I" + (i + 1) + " = " + decoys.get(i));
         return out;
     }
 
@@ -296,10 +429,14 @@ public final class WarpRegistrar {
      * свежий набор обманок. Обычный WireGuard и чужие серверы не трогаем.
      */
     static String hardenForDpi(String raw, boolean masking) {
-        return hardenForDpi(raw, masking, false);
+        return hardenForDpi(raw, masking, false, null);
     }
 
     static String hardenForDpi(String raw, boolean masking, boolean forceCloudflare) {
+        return hardenForDpi(raw, masking, forceCloudflare, null);
+    }
+
+    static String hardenForDpi(String raw, boolean masking, boolean forceCloudflare, MaskOpts opts) {
         if (raw == null || !masking) return raw;
         String low = raw.toLowerCase(Locale.ROOT);
         boolean cf = forceCloudflare
@@ -308,7 +445,7 @@ public final class WarpRegistrar {
                 || low.contains("\nreserved") || low.startsWith("reserved");
         if (!cf) return raw;
 
-        List<String> awg = buildAwg(raw, true);
+        List<String> awg = buildAwg(true, opts);
         String[] lines = raw.replace("\r\n", "\n").split("\n", -1);
         StringBuilder sb = new StringBuilder(raw.length() + 512);
         boolean inIface = false;
@@ -369,17 +506,61 @@ public final class WarpRegistrar {
         return "<b 0x" + sb + ">";
     }
 
-    /** TLS 1.2/1.3 ClientHello: валидный record-заголовок, внутри шум. */
-    private static String tlsLikeHello() {
-        int body = 180 + RNG.nextInt(220);
-        byte[] rnd = new byte[body];
+    /** правдоподобные SNI: TLS-обманка выглядит как рукопожатие к популярному сайту. */
+    private static final String[] SNI_POOL = {
+            "www.microsoft.com", "update.microsoft.com", "login.live.com",
+            "www.google.com", "fonts.gstatic.com", "www.bing.com",
+            "cdn.jsdelivr.net", "www.cloudflare.com", "cdn.cloudflare.net",
+            "www.apple.com", "ocsp.apple.com", "static.cloudflareinsights.com",
+            "www.amazon.com", "telemetry.mozilla.org", "cdnjs.cloudflare.com"
+    };
+
+    /**
+     * TLS ClientHello. Если sni — собирается настоящий ClientHello с расширением
+     * server_name и живым именем из пула (такой UDP-пакет DPI читает как обычный
+     * HTTPS-старт). Иначе — прежний «шумовой» вариант с валидным record-заголовком.
+     */
+    private static String tlsLikeHello(boolean sni) {
+        if (!sni) {
+            int bodyNo = 180 + RNG.nextInt(220);
+            byte[] rndNo = new byte[bodyNo];
+            RNG.nextBytes(rndNo);
+            StringBuilder s0 = new StringBuilder();
+            s0.append("160301");
+            s0.append(String.format(Locale.ROOT, "%04x", (bodyNo + 4) & 0xFFFF));
+            s0.append("01");
+            s0.append(String.format(Locale.ROOT, "%06x", bodyNo & 0xFFFFFF));
+            s0.append(toHex(rndNo));
+            return "<b 0x" + s0 + ">";
+        }
+
+        byte[] name = SNI_POOL[RNG.nextInt(SNI_POOL.length)].getBytes(StandardCharsets.US_ASCII);
+        int nameLen = name.length;
+        int listLen = 1 + 2 + nameLen;          // name_type + name_len + имя
+        int sniExtLen = 2 + listLen;            // server_name_list с префиксом длины
+        int extBlock = 4 + sniExtLen;           // extension: type(2) + len(2) + тело
+        int hsLen = 2 + 32 + 1 + 4 + 2 + 2 + extBlock; // ver + random + sid + ciphers + comp + ext_len + exts
+        int recLen = hsLen + 4;
+        byte[] rnd = new byte[32];
         RNG.nextBytes(rnd);
+
         StringBuilder sb = new StringBuilder();
-        sb.append("160301");            // handshake + TLS1.0 record (совместимо)
-        sb.append(String.format(Locale.ROOT, "%04x", (body + 4) & 0xFFFF));
-        sb.append("01");                // client_hello
-        sb.append(String.format(Locale.ROOT, "%06x", body & 0xFFFFFF));
-        sb.append(toHex(rnd));
+        sb.append("160301");
+        sb.append(String.format(Locale.ROOT, "%04x", recLen & 0xFFFF));
+        sb.append("01");
+        sb.append(String.format(Locale.ROOT, "%06x", hsLen & 0xFFFFFF));
+        sb.append("0303");                                     // версия клиента
+        sb.append(toHex(rnd));                                 // client random
+        sb.append("00");                                       // session id: пусто
+        sb.append("00021301");                                 // cipher suites: TLS_AES_128_GCM_SHA256
+        sb.append("0100");                                     // compression: null
+        sb.append(String.format(Locale.ROOT, "%04x", extBlock & 0xFFFF));
+        sb.append("0000");                                     // расширение server_name
+        sb.append(String.format(Locale.ROOT, "%04x", sniExtLen & 0xFFFF));
+        sb.append(String.format(Locale.ROOT, "%04x", listLen & 0xFFFF));
+        sb.append("00");                                       // name_type: host_name
+        sb.append(String.format(Locale.ROOT, "%04x", nameLen & 0xFFFF));
+        sb.append(toHex(name));
         return "<b 0x" + sb + ">";
     }
 
@@ -397,6 +578,88 @@ public final class WarpRegistrar {
         sb.append(toHex(label));
         sb.append("0000010001");        // type A, class IN
         return "<b 0x" + sb + ">";
+    }
+
+    /**
+     * IKEv2 SA_INIT (UDP/500): заголовок настоящий, внутри шум.
+     * Порт 500 — родной для WARP/IPsec, поэтому такой пакет читается DPI как
+     * легитимное начало IPsec-сессии, а не как «неизвестный UDP-мусор».
+     * Структура: initiator SPI (8) + responder SPI (8, нули) + next payload (1)
+     * + version (1, 0x20=IKEv2) + exchange (1, 0x22=IKE_SA_INIT) + flags (1)
+     * + message id (4) + length (4, big-endian) = 28 байт заголовка.
+     */
+    private static String ikeLikeInit() {
+        int body = 120 + RNG.nextInt(380);
+        byte[] spi = new byte[8];
+        RNG.nextBytes(spi);
+        StringBuilder sb = new StringBuilder();
+        sb.append(toHex(spi));
+        sb.append("0000000000000000");
+        sb.append("21");                                        // next payload: SA
+        sb.append("20");                                        // version: IKEv2
+        sb.append("22");                                        // exchange: IKE_SA_INIT
+        sb.append("08");                                        // flags: initiator
+        sb.append("00000000");                                  // message id
+        sb.append(String.format(Locale.ROOT, "%08x", 28 + body)); // общая длина
+        sb.append(hex(body));
+        return "<b 0x" + sb + ">";
+    }
+
+    /**
+     * STUN Binding Request — трафик голосовых/видеозвонков (WebRTC).
+     * Структура: type(2)=0x0001 + length(2, кратно 4) + magic cookie(4)=0x2112A442
+     * + transaction id(12) + случайные атрибуты.
+     */
+    private static String stunLikeBind() {
+        byte[] txn = new byte[12];
+        RNG.nextBytes(txn);
+        int attrLen = 4 * (2 + RNG.nextInt(12));
+        byte[] attr = new byte[attrLen];
+        RNG.nextBytes(attr);
+        StringBuilder sb = new StringBuilder();
+        sb.append("0001");
+        sb.append(String.format(Locale.ROOT, "%04x", attrLen & 0xFFFF));
+        sb.append("2112a442");
+        sb.append(toHex(txn));
+        sb.append(toHex(attr));
+        return "<b 0x" + sb + ">";
+    }
+
+    /**
+     * DTLS ClientHello — медиапоток WebRTC/SRTP. Record-заголовок (content type
+     * 0x16, DTLS 1.2 = 0xFEFD, epoch, sequence, length) + handshake-заголовок
+     * клиента; внутри шум, чтобы пакет не был пустым.
+     */
+    private static String dtlsLikeHello() {
+        int body = 180 + RNG.nextInt(300);
+        byte[] rnd = new byte[body];
+        RNG.nextBytes(rnd);
+        StringBuilder sb = new StringBuilder();
+        sb.append("16");                                        // content type: handshake
+        sb.append("fefd");                                      // DTLS 1.2
+        sb.append("0000");                                      // epoch
+        sb.append("000000000000");                              // sequence number
+        sb.append(String.format(Locale.ROOT, "%04x", (body + 12) & 0xFFFF));
+        sb.append("01");                                        // client_hello
+        sb.append(String.format(Locale.ROOT, "%06x", body & 0xFFFFFF));
+        sb.append("0000");                                      // message_seq
+        sb.append("000000");                                    // fragment_offset
+        sb.append(String.format(Locale.ROOT, "%06x", body & 0xFFFFFF)); // fragment_length
+        sb.append(toHex(rnd));
+        return "<b 0x" + sb + ">";
+    }
+
+    /**
+     * NTP-запрос (UDP/123): 48-байтовый пакет, первый байт 0x23
+     * (LI=0, VN=4, Mode=3=client), остальное — нули плюс случайная метка
+     * времени передатчика. NTP провайдеры почти никогда не блокируют.
+     */
+    private static String ntpLikeQuery() {
+        byte[] pkt = new byte[48];
+        RNG.nextBytes(pkt);
+        pkt[0] = 0x23;
+        for (int i = 1; i < 40; i++) pkt[i] = 0;
+        return "<b 0x" + toHex(pkt) + ">";
     }
 
     private static String toHex(byte[] b) {
