@@ -32,22 +32,39 @@ jobs:
         run: |
           ./gradlew assembleRelease
 
-      - name: Zipalign APK
+      - name: Sign APK with signing lineage
         run: |
-          $ANDROID_HOME/build-tools/*/zipalign -v 4 app/build/outputs/apk/release/app-release-unsigned.apk app/build/outputs/apk/release/vpn-cborchik.apk || true
-          cp app/build/outputs/apk/release/app-release.apk app/build/outputs/apk/release/vpn-cborchik.apk 2>/dev/null || true
+          set -e
+          BT_DIR="$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)"
+          APK="app/build/outputs/apk/release/app-release.apk"
+          OUT="app/build/outputs/apk/release/vpn-cborchik.apk"
+          # v2 подписывается старым debug-ключом (android 8 и ниже),
+          # v3 — новым release-ключом с lineage old→new (android 9+).
+          "$BT_DIR/apksigner" sign \
+            --ks app/legacy-debug.jks --ks-pass pass:android \
+            --ks-key-alias androiddebugkey \
+            --next-signer \
+            --ks app/release-keystore.jks --ks-pass pass:vpn-cborchik-release \
+            --ks-key-alias vpn-cborchik \
+            --lineage app/rotation-lineage.bin \
+            --rotation-min-sdk-version 28 \
+            --v1-signing-enabled false --v2-signing-enabled true \
+            --v3-signing-enabled true --v4-signing-enabled false \
+            --in "$APK" --out "$OUT"
+          "$BT_DIR/apksigner" verify -v --print-certs "$OUT"
+          "$BT_DIR/zipalign" -c -v 4 "$OUT"
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
           name: vpn-cborchik-apk
-          path: app/build/outputs/apk/release/*.apk
+          path: app/build/outputs/apk/release/vpn-cborchik.apk
           retention-days: 30
 
       - name: Create GitHub Release
         if: success()
         uses: softprops/action-gh-release@v2
         with:
-          files: app/build/outputs/apk/release/*.apk
+          files: app/build/outputs/apk/release/vpn-cborchik.apk
           tag_name: ${{ github.ref_name }}
           generate_release_notes: true

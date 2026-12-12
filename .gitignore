@@ -28,3 +28,4 @@ libs_disabled/
 *.log
 
 !app/release-keystore.jks
+!app/legacy-debug.jks
