@@ -955,19 +955,21 @@ public class MainActivity extends Activity {
         row.setOrientation(LinearLayout.HORIZONTAL);
         LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        rlp.bottomMargin = dp(6);
+        rlp.bottomMargin = dp(8);
         row.setLayoutParams(rlp);
-        row.setPadding(dp(12), dp(13), dp(12), dp(13));
+        row.setMinimumHeight(dp(64));
+        row.setPadding(dp(14), dp(14), dp(14), dp(14));
         row.setBackgroundResource(R.drawable.mode_tile_bg);
         row.setClickable(true);
         row.setFocusable(true);
 
         TextView flag = new TextView(ctx);
-        LinearLayout.LayoutParams fp = new LinearLayout.LayoutParams(dp(40), dp(40));
-        fp.setMarginEnd(dp(12));
+        LinearLayout.LayoutParams fp = new LinearLayout.LayoutParams(dp(42), dp(42));
+        fp.setMarginEnd(dp(14));
         flag.setLayoutParams(fp);
         flag.setText(countryFlag(tagBase(key)));
-        flag.setTextSize(26);
+        flag.setTextSize(24);
+        flag.setIncludeFontPadding(false);
         flag.setGravity(Gravity.CENTER);
         row.addView(flag);
 
@@ -1099,20 +1101,22 @@ public class MainActivity extends Activity {
             row.setOrientation(LinearLayout.HORIZONTAL);
             LinearLayout.LayoutParams erlp = new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-            erlp.bottomMargin = dp(6);
+            erlp.bottomMargin = dp(8);
             row.setLayoutParams(erlp);
-            row.setPadding(dp(10), dp(12), dp(10), dp(12));
+            row.setMinimumHeight(dp(64));
+            row.setPadding(dp(12), dp(14), dp(12), dp(14));
             row.setBackgroundResource(R.drawable.mode_tile_bg);
             row.setSelected(i == selected);
             row.setClickable(true);
             row.setFocusable(true);
 
             TextView flag = new TextView(this);
-            LinearLayout.LayoutParams fp = new LinearLayout.LayoutParams(dp(38), dp(38));
-            fp.setMarginEnd(dp(10));
+            LinearLayout.LayoutParams fp = new LinearLayout.LayoutParams(dp(42), dp(42));
+            fp.setMarginEnd(dp(12));
             flag.setLayoutParams(fp);
             flag.setText(code == null ? "\uD83C\uDF10" : countryFlag(code));
             flag.setTextSize(24);
+            flag.setIncludeFontPadding(false);
             flag.setGravity(Gravity.CENTER);
             row.addView(flag);
 
