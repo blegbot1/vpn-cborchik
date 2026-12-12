@@ -685,6 +685,7 @@ public class WarpTunnelService extends VpnService {
             long hsRx = -1;
             long hsTx = -1;
             int tick = 0;
+            int pingFails = 0;
             while (!monitorStop && running && handle == h && gen == runGen) {
                 try { Thread.sleep(1000); } catch (InterruptedException e) { return; }
                 if (monitorStop || !running || handle != h || gen != runGen) return;
@@ -741,6 +742,32 @@ public class WarpTunnelService extends VpnService {
 
                 if (tick++ % 5 == 0) {
                     lastPing = Stats.pingTcp("1.1.1.1", 443, 2500);
+                    if (lastPing < 0) {
+                        pingFails++;
+                        AppLog.w(TAG, "watchdog: туннель не отвечает "
+                                + pingFails + "/3");
+                    } else {
+                        pingFails = 0;
+                    }
+                    // чёрная дыра: handshake жив, но байты не идут и DNS/пинг
+                    // через туннель не проходит. Держать такой tun = «интернет
+                    // умер, выключи VPN». Перезапускаем один раз, а если и это
+                    // не вышло — гасим VPN, чтобы приложения пошли напрямую.
+                    boolean silent = prevRx >= 0 && u.rx == prevRx && u.tx == prevTx;
+                    if (pingFails >= 3 && silent) {
+                        AppLog.w(TAG, "watchdog: туннель мёртв — перезапуск");
+                        broadcast("статус: туннель не отвечает, переподключаюсь...");
+                        String rawCfg = getSharedPreferences(PREFS, MODE_PRIVATE)
+                                .getString(KEY_RAW, null);
+                        if (!restartTunnel(rawCfg)) {
+                            AppLog.w(TAG, "watchdog: перезапуск не удался, выключаю VPN");
+                            broadcast("статус: туннель мёртв — VPN выключен, интернет напрямую");
+                            stopTunnel();
+                            try { stopForeground(STOP_FOREGROUND_REMOVE); } catch (Throwable ignored) { }
+                            stopSelf();
+                        }
+                        return;
+                    }
                 }
 
                 if (tick % 2 == 0) {
