@@ -277,8 +277,11 @@ public final class UpdateManager {
     }
 
     /**
-     * apk должен быть нашим пакетом и подписан тем же ключом, иначе — подмена.
-     * На API 28+ берём signingInfo (v2/v3), на старых — v1-подписи.
+     * apk должен быть нашим пакетом и подписан ключом, который система
+     * примет поверх установленного. На API 28+ учитываем v3 lineage:
+     * текущие подписи приложения должны быть в истории подписей нового apk
+     * (смена ключа разрешена только если старый ключ есть в lineage).
+     * На старых API сравниваем v1/v2-подписи напрямую.
      * Возвращает VERIFY_*: важно отличить «другой пакет» от «другая подпись»,
      * иначе после смены ключа юзер видит бесполезное «отказ» вместо
      * инструкции переустановить приложение.
@@ -301,6 +304,17 @@ public final class UpdateManager {
                 }
                 want = digests(mine.signingInfo.getApkContentsSigners());
                 got = digests(info.signingInfo.getApkContentsSigners());
+                // v3 lineage: установщик разрешит апдейт, если ключи текущего
+                // приложения есть в истории подписей нового apk. Проверять
+                // надо «установленное ⊆ история нового», а не наоборот:
+                // история нового содержит и старый, и новый ключ, поэтому
+                // обратное включение всегда ложно и блокирует любой апдейт
+                // с ротацией (1.7→1.8 и все последующие).
+                try {
+                    String[] hist = digests(info.signingInfo.getSigningCertificateHistory());
+                    if (hist != null && hist.length > 0) got = hist;
+                } catch (Throwable ignored) {
+                }
             } else {
                 mine = pm.getPackageInfo(ctx.getPackageName(),
                         android.content.pm.PackageManager.GET_SIGNATURES);
@@ -317,9 +331,13 @@ public final class UpdateManager {
             if (want == null || got == null || want.length == 0 || got.length == 0) {
                 return VERIFY_UNKNOWN;
             }
+            // got — ключи/история нового apk, want — чем подписан установленный.
+            // каждый ключ установленного должен быть в множестве допустимых
+            // ключей нового apk, иначе система не поставит его поверх.
             java.util.HashSet<String> set = new java.util.HashSet<>();
-            for (String s : want) set.add(s);
-            for (String s : got) {
+            for (String s : got) if (s != null) set.add(s);
+            if (set.isEmpty()) return VERIFY_UNKNOWN;
+            for (String s : want) {
                 if (s == null || !set.contains(s)) return VERIFY_SIGNATURE;
             }
             return VERIFY_OK;

@@ -2626,18 +2626,19 @@ public class MainActivity extends Activity {
     }
 
     /**
-     * Старая версия подписана другим ключом: система не даст поставить apk
-     * поверх неё. Единственный путь — скачать apk, удалить приложение,
-     * поставить заново. Кнопки дают сделать это без поиска по сайту.
+     * Старая версия подписана другим ключом. В новом apk есть v3-lineage
+     * со старым ключом, поэтому на android 9+ его можно поставить поверх
+     * без удаления и потери данных. Если прошивка старая и установщик
+     * ругается — тогда удалить и поставить заново.
      */
     private void promptReinstall(String version, String url) {
         if (isFinishing() || isDestroyed()) return;
         new android.app.AlertDialog.Builder(this)
                 .setTitle("обновления " + version)
-                .setMessage("версия подписана другим ключом, обновление поверх неё невозможно.\n\n"
+                .setMessage("версия подписана другим ключом, автообновление невозможно.\n\n"
                         + "1. скачай новый apk\n"
-                        + "2. удали это приложение\n"
-                        + "3. установи скачанный apk")
+                        + "2. установи его поверх — на android 9+ данные сохранятся\n"
+                        + "3. если установщик не даёт — удали приложение и поставь apk заново")
                 .setNegativeButton("ПОЗЖЕ", (d, w) -> { })
                 .setNeutralButton("УДАЛИТЬ", (d, w) -> uninstallSelf())
                 .setPositiveButton("СКАЧАТЬ APK", (d, w) -> openApkPage(url))
@@ -2649,7 +2650,7 @@ public class MainActivity extends Activity {
             Intent i = new Intent(Intent.ACTION_VIEW, android.net.Uri.parse(url));
             i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
             startActivity(i);
-            toast("скачай apk, потом удали это приложение");
+            toast("скачай apk и установи поверх — данные сохранятся");
         } catch (Throwable t) {
             AppLog.w("CPLite/UI", "открыть apk: " + t);
             toast("не открылось — скачай apk вручную");
