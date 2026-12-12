@@ -124,15 +124,11 @@ public class MainActivity extends Activity {
     private NeonEdgeView neonEdge;
     private ConnectRingView connectRing;
     private TrafficGraphView trafficGraph;
-    private TextView brandTitle;
-    private TextView splitToggle;
 
-    /* анимации (вынесены в AnimationsManager) */
-    private AnimationsManager animMgr;
+    /* анимации (ValueAnimator-ы создаются лениво) */
     private ValueAnimator ringPulse;
     private ValueAnimator statusPulse;
     private ValueAnimator idlePulse;
-    private ValueAnimator brandGlow;
     private boolean ambientRunning = false;
     private static final Typeface TF_MONO = Typeface.MONOSPACE;
     private static final Typeface TF_MONO_BOLD = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD);
@@ -534,8 +530,6 @@ public class MainActivity extends Activity {
         neonEdge = findViewById(R.id.neon_edge);
         connectRing = findViewById(R.id.connect_ring);
         trafficGraph = findViewById(R.id.traffic_graph);
-        brandTitle = findViewById(R.id.brand_title);
-        splitToggle = findViewById(R.id.split_toggle);
 
         sessionState = findViewById(R.id.session_state);
         sessionUptime = findViewById(R.id.session_uptime);
@@ -604,7 +598,6 @@ public class MainActivity extends Activity {
             bouncePower();
             toggle();
         });
-        bindSplitToggle();
         findViewById(R.id.action_panel).setOnClickListener(v -> showTab(TAB_SERVERS));
         statusText.setOnClickListener(v -> showTab(TAB_SERVERS));
 
@@ -632,8 +625,8 @@ public class MainActivity extends Activity {
         }
         rebuildExtraServers();
         rebuildWarpList();
+        startAmbientAnimations();
         showTab(TAB_VPN);
-        if (animMgr != null) animMgr.startAmbient();
         refreshStatus();
         refreshWarpUi();
         selfTest();
@@ -649,7 +642,6 @@ public class MainActivity extends Activity {
             registerReceiver(receiver, filter);
         }
         killSwitch = new KillSwitchManager(this);
-        animMgr = new AnimationsManager(this);
         displayDensity = getResources().getDisplayMetrics().density;
 
         // заставка — только на холодном старте; при пересоздании активити сразу прячем
@@ -686,7 +678,8 @@ public class MainActivity extends Activity {
     private void showTab(int tab) {
         currentTab = tab;
         // гало дышит только на активной вкладке VPN; скрытые экраны не анимируем
-        if (animMgr != null) { if (tab == TAB_VPN) animMgr.startIdlePulse(); else animMgr.stopIdlePulse(); }
+        if (tab == TAB_VPN) { startIdlePulse(); setAmbient(true); }
+        else { stopIdlePulse(); setAmbient(false); }
         for (int i = 0; i < screens.length; i++) {
             screens[i].setVisibility(i == tab ? View.VISIBLE : View.GONE);
             navItems[i].setBackgroundResource(i == tab ? R.drawable.mode_tile_bg : R.drawable.bottom_nav_item_bg_land);
@@ -772,25 +765,6 @@ public class MainActivity extends Activity {
             powerHalo.setScaleX(1f);
             powerHalo.setScaleY(1f);
         }
-    }
-
-    private void startBrandGlow() {
-        if (brandTitle == null || brandGlow != null) return;
-        brandGlow = ValueAnimator.ofFloat(0f, 1f);
-        brandGlow.setDuration(2600L);
-        brandGlow.setRepeatCount(ValueAnimator.INFINITE);
-        brandGlow.setInterpolator(new AccelerateDecelerateInterpolator());
-        brandGlow.addUpdateListener(a -> {
-            float f = (float) a.getAnimatedValue();
-            float s = 0.5f + 0.5f * (float) Math.sin(f * 6.2832f);
-            int glow = (int) (4f + 9f * s);
-            int alpha = (int) (90 + 120 * s);
-            brandTitle.setShadowLayer(glow, 0f, 0f, Color.argb(alpha, 75, 255, 216));
-            float scale = 1f + 0.014f * s;
-            brandTitle.setScaleX(scale);
-            brandTitle.setScaleY(scale);
-        });
-        brandGlow.start();
     }
 
     private void setAmbient(boolean on) {
@@ -979,7 +953,10 @@ public class MainActivity extends Activity {
         Context ctx = this;
         LinearLayout row = new LinearLayout(ctx);
         row.setOrientation(LinearLayout.HORIZONTAL);
-        row.setLayoutParams(new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        rlp.bottomMargin = dp(6);
+        row.setLayoutParams(rlp);
         row.setPadding(dp(12), dp(13), dp(12), dp(13));
         row.setBackgroundResource(R.drawable.mode_tile_bg);
         row.setClickable(true);
@@ -1120,8 +1097,10 @@ public class MainActivity extends Activity {
 
             LinearLayout row = new LinearLayout(this);
             row.setOrientation(LinearLayout.HORIZONTAL);
-            row.setLayoutParams(new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+            LinearLayout.LayoutParams erlp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            erlp.bottomMargin = dp(6);
+            row.setLayoutParams(erlp);
             row.setPadding(dp(10), dp(12), dp(10), dp(12));
             row.setBackgroundResource(R.drawable.mode_tile_bg);
             row.setSelected(i == selected);
@@ -1503,31 +1482,6 @@ public class MainActivity extends Activity {
             }
         }
         return new String[]{host, port};
-    }
-
-    private void bindSplitToggle() {
-        if (splitToggle == null) return;
-        refreshSplitToggle();
-        splitToggle.setOnClickListener(v -> {
-            boolean on = SplitTunnel.toggle(this);
-            refreshSplitToggle();
-            toast(on
-                    ? "умный туннель: VPN только для заблокированных в РФ"
-                    : "полный туннель: весь трафик через VPN");
-            if (WarpTunnelService.isRunning() || EngineVpnService.isRunning()) {
-                toast("переподключись, чтобы применить");
-            }
-        });
-    }
-
-    private void refreshSplitToggle() {
-        if (splitToggle == null) return;
-        boolean on = SplitTunnel.enabled(this);
-        splitToggle.setText(on
-                ? "УМНЫЙ ТУННЕЛЬ · ЗАБЛОКИРОВАННЫЕ"
-                : "ПОЛНЫЙ ТУННЕЛЬ · ВЕСЬ ТРАФИК");
-        splitToggle.setBackgroundResource(on ? R.drawable.chip_status_on : R.drawable.chip_status_off);
-        splitToggle.setTextColor(Color.parseColor(on ? "#FF7CFFE2" : "#FF7A9098"));
     }
 
     /* ---------------- WARP ---------------- */
@@ -2641,6 +2595,10 @@ public class MainActivity extends Activity {
     }
 
     private int dp(int v) {
+        // displayDensity ставится в конце onCreate, а списки строятся раньше:
+        // без ленивой инициализации dp() возвращал отрицательные миллиметры,
+        // padding становился отрицательным и строки налезали друг на друга
+        if (displayDensity <= 0f) displayDensity = getResources().getDisplayMetrics().density;
         return Math.round(displayDensity * v);
     }
 
@@ -2744,7 +2702,9 @@ public class MainActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
-        if (animMgr != null) { animMgr.startAmbient(); if (currentTab == TAB_VPN) animMgr.startIdlePulse(); }
+        startAmbientAnimations();
+        if (currentTab == TAB_VPN) { startIdlePulse(); setAmbient(true); }
+        else { stopIdlePulse(); setAmbient(false); }
         // тикер сессии не должен крутиться в фоне: только на экране
         ui.removeCallbacks(sessionTicker);
         ui.postDelayed(sessionTicker, 1000L);
@@ -2756,7 +2716,8 @@ public class MainActivity extends Activity {
 
     @Override
     protected void onPause() {
-        if (animMgr != null) animMgr.cancelAll();
+        setAmbient(false);
+        stopIdlePulse();
         ui.removeCallbacks(sessionTicker);
         ui.removeCallbacks(autoPing);
         super.onPause();
@@ -2768,7 +2729,8 @@ public class MainActivity extends Activity {
             unregisterReceiver(receiver);
         } catch (Throwable ignored) {
         }
-        if (animMgr != null) animMgr.cancelAll();
+        setAmbient(false);
+        stopIdlePulse();
         ui.removeCallbacks(sessionTicker);
         ui.removeCallbacks(autoPing);
         ui.removeCallbacks(watchdog);

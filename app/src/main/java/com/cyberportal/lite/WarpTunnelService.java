@@ -317,9 +317,6 @@ public class WarpTunnelService extends VpnService {
                 }
                 ini = stripReserved(ini);
                 ini = WarpRegistrar.hardenForDpi(ini, maskingEnabled(), cfCfg, maskOpts);
-                if (SplitTunnel.enabled(this)) {
-                    ini = SplitTunnel.rewriteAllowedIps(ini, host);
-                }
                 broadcast("статус: подключение (" + host + ":" + port + ")...");
 
                 Builder b = new Builder();
@@ -340,19 +337,13 @@ public class WarpTunnelService extends VpnService {
                     try { b.addAddress(cidr[0], Integer.parseInt(cidr[1])); }
                     catch (Throwable ignored) { }
                 }
-                boolean split = SplitTunnel.enabled(this);
-                if (split) {
-                    SplitTunnel.applyRoutes(b, host);
-                    AppLog.i(TAG, "умный туннель: только заблокированные префиксы");
-                } else {
-                    for (String route : cfg.allowedIps) {
-                        String[] cidr = splitCidr(route);
-                        if (cidr == null) continue;
-                        try { b.addRoute(cidr[0], Integer.parseInt(cidr[1])); }
-                        catch (Throwable ignored) { }
-                    }
-                    SplitTunnel.excludeWarpEndpoints(b, WARP_HOSTS);
+                for (String route : cfg.allowedIps) {
+                    String[] cidr = splitCidr(route);
+                    if (cidr == null) continue;
+                    try { b.addRoute(cidr[0], Integer.parseInt(cidr[1])); }
+                    catch (Throwable ignored) { }
                 }
+                excludeWarpEndpoints(b, WARP_HOSTS);
                 for (String dns : cfg.dns) {
                     String ip = dns.contains("/") ? dns.substring(0, dns.indexOf('/')) : dns;
                     try { b.addDnsServer(ip); } catch (Throwable ignored) { }
@@ -932,9 +923,23 @@ public class WarpTunnelService extends VpnService {
         return String.join("\n", lines);
     }
 
+    /**
+     * На Android 13+ исключаем anycast WARP из полного туннеля, чтобы
+     * handshake не проваливался в чёрную дыру 0.0.0.0/0.
+     */
+    private static void excludeWarpEndpoints(VpnService.Builder b, String[] hosts) {
+        if (Build.VERSION.SDK_INT < 33 || hosts == null) return;
+        for (String h : hosts) {
+            try {
+                java.net.InetAddress a = java.net.InetAddress.getByName(h);
+                b.excludeRoute(new android.net.IpPrefix(a, a.getAddress().length == 4 ? 32 : 128));
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
     /** "172.16.0.2/32" -> {"172.16.0.2","32"}; "1.2.3.4" -> {"1.2.3.4","32"} */
-    private static String[] splitCidr(String s) {
-        try {
+    private static String[] splitCidr(String s) {        try {
             int slash = s.indexOf('/');
             if (slash >= 0) {
                 return new String[]{s.substring(0, slash), s.substring(slash + 1)};
