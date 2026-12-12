@@ -93,6 +93,10 @@ public class WarpTunnelService extends VpnService {
     /** слушатель смены сети: после Wi-Fi → LTE старый UDP-сокет часто мёртв. */
     private ConnectivityManager.NetworkCallback netCallback;
     private volatile long lastNetRestart = 0;
+    /** сколько раз watchdog уже перезапускал мёртвый канал в этой сессии.
+     *  один авто-рестарт, иначе при «handshake есть, данных нет» получаем
+     *  бесконечный цикл переподключений и VPN так и не отпускает интернет. */
+    private volatile int watchdogRestarts = 0;
 
     public static boolean isRunning() {
         return running;
@@ -175,6 +179,7 @@ public class WarpTunnelService extends VpnService {
             stopTunnel();
         }
         monitorStop = false;
+        watchdogRestarts = 0;
         final long gen = ++runGen;
         myGen = gen;
 
@@ -759,9 +764,13 @@ public class WarpTunnelService extends VpnService {
                         broadcast("статус: туннель не отвечает, переподключаюсь...");
                         String rawCfg = getSharedPreferences(PREFS, MODE_PRIVATE)
                                 .getString(KEY_RAW, null);
-                        if (!restartTunnel(rawCfg)) {
+                        boolean giveUp = watchdogRestarts >= 1;
+                        if (!giveUp) watchdogRestarts++;
+                        if (giveUp || !restartTunnel(rawCfg)) {
                             AppLog.w(TAG, "watchdog: перезапуск не удался, выключаю VPN");
                             broadcast("статус: туннель мёртв — VPN выключен, интернет напрямую");
+                            getSharedPreferences(PREFS, MODE_PRIVATE).edit()
+                                    .putBoolean(KEY_WANT, false).apply();
                             stopTunnel();
                             try { stopForeground(STOP_FOREGROUND_REMOVE); } catch (Throwable ignored) { }
                             stopSelf();
