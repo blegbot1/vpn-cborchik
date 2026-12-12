@@ -150,6 +150,7 @@ public class MainActivity extends Activity {
 
     /* warp screen */
     private ButtonLike btnGenWarp;
+    private ButtonLike btnGenAll;
     private ButtonLike btnWarpParams;
     private TextView warpStatus;
     private TextView warpParamsSummary;
@@ -554,6 +555,7 @@ public class MainActivity extends Activity {
         exitNodePing = findViewById(R.id.exit_node_ping);
 
         btnGenWarp = new ButtonLike((TextView) findViewById(R.id.btn_gen_warp));
+        btnGenAll = new ButtonLike((TextView) findViewById(R.id.btn_gen_all));
         btnWarpParams = new ButtonLike((TextView) findViewById(R.id.btn_warp_params));
         warpStatus = findViewById(R.id.warp_status);
         warpParamsSummary = findViewById(R.id.warp_params_summary);
@@ -1533,6 +1535,7 @@ public class MainActivity extends Activity {
     private void setupWarp() {
         setupWarpCountries();
         btnGenWarp.setOnClickListener(v -> generateWarp());
+        if (btnGenAll != null) btnGenAll.setOnClickListener(v -> generateAllWarps());
         if (btnWarpParams != null) btnWarpParams.setOnClickListener(v -> warpParamsDialog());
         btnConnectWarp.setOnClickListener(v -> {
             if (generatedWarpRaw == null || generatedWarpRaw.trim().isEmpty()) {
@@ -2054,6 +2057,14 @@ public class MainActivity extends Activity {
                 }
                 cfg = WarpRegistrar.register(mtu, port, dns, ka, template, mask, mo,
                         getSharedPreferences(PREFS, MODE_PRIVATE));
+                if (cfg != null && !"random".equals(want)) {
+                    int ci = 0;
+                    for (int i = 0; i < WARP_COUNTRIES.length; i++) {
+                        if (WARP_COUNTRIES[i].equals(want)) { ci = i; break; }
+                    }
+                    cfg = WarpRegistrar.retarget(cfg,
+                            WarpRegistrar.ANYCAST_HOSTS[ci % WarpRegistrar.ANYCAST_HOSTS.length]);
+                }
             } catch (Throwable t) {
                 err = t.getMessage() == null ? t.toString() : t.getMessage();
             }
@@ -2077,6 +2088,67 @@ public class MainActivity extends Activity {
                 toast("WARP: " + warpCountryName(want));
             });
         }, "warp-gen").start();
+    }
+
+    /**
+     * Один свежий ключ + пул anycast-хостов Cloudflare = набор WARP-профилей
+     * «по странам» в списке серверов. Ключ один, поэтому не долбим API 11 раз.
+     */
+    private void generateAllWarps() {
+        if (btnGenAll != null) btnGenAll.setEnabled(false);
+        btnGenWarp.setEnabled(false);
+        final int mtu = warpMtu();
+        final int port = warpPort();
+        final int ka = warpKeepalive();
+        final boolean mask = warpMasking();
+        final String dns = warpDns();
+        final WarpRegistrar.MaskOpts mo =
+                WarpRegistrar.MaskOpts.fromPrefs(getSharedPreferences(PREFS, MODE_PRIVATE));
+        warpStatus.setText("собираю WARP для всех стран...");
+        new Thread(() -> {
+            String base = null;
+            String err = null;
+            try {
+                String template = null;
+                try {
+                    template = readAsset("warp_test.conf");
+                } catch (Throwable ignored) {
+                }
+                base = WarpRegistrar.register(mtu, port, dns, ka, template, mask, mo,
+                        getSharedPreferences(PREFS, MODE_PRIVATE));
+            } catch (Throwable t) {
+                err = t.getMessage() == null ? t.toString() : t.getMessage();
+            }
+            final String baseCfg = base;
+            final String outErr = err;
+            runOnUiThread(() -> {
+                btnGenWarp.setEnabled(true);
+                if (btnGenAll != null) btnGenAll.setEnabled(true);
+                if (baseCfg == null) {
+                    warpStatus.setText("не удалось сгенерировать: " + outErr);
+                    toast("WARP: " + outErr);
+                    return;
+                }
+                String last = null;
+                for (int i = 0; i < WARP_COUNTRIES.length; i++) {
+                    String code = WARP_COUNTRIES[i];
+                    String host = WarpRegistrar.ANYCAST_HOSTS[
+                            i % WarpRegistrar.ANYCAST_HOSTS.length];
+                    String cfg = WarpRegistrar.retarget(baseCfg, host);
+                    String label = "WARP · " + countryFlag(code) + " " + warpCountryName(code);
+                    last = cfg;
+                    addWarpEntry(cfg, label);
+                    addConfigItem(new ConfigItem(ConfigItem.TYPE_WARP, label, cfg));
+                }
+                if (last != null) {
+                    generatedWarpRaw = last;
+                    saveWarp(last);
+                }
+                refreshWarpUi();
+                warpStatus.setText("готово ✓ " + WARP_COUNTRIES.length + " WARP · все страны");
+                toast("WARP: " + WARP_COUNTRIES.length + " стран");
+            });
+        }, "warp-all").start();
     }
 
     private void saveWarp(String raw) {

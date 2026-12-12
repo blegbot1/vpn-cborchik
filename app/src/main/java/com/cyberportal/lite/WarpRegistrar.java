@@ -48,6 +48,12 @@ public final class WarpRegistrar {
     public static final String WARP_PEER_KEY = "bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo=";
     public static final String DEFAULT_ENDPOINT_HOST = "engage.cloudflareclient.com";
 
+    /** anycast-адреса Cloudflare WARP: разные «узлы» для профилей по странам. */
+    public static final String[] ANYCAST_HOSTS = {
+            "162.159.192.1", "162.159.192.2", "162.159.193.1", "162.159.195.1",
+            "188.114.96.1", "188.114.97.1", "188.114.98.1", "188.114.99.1"
+    };
+
     /** Curve25519: p = 2^255 - 19, a24 = 121665. */
     private static final BigInteger P = BigInteger.ONE.shiftLeft(255).subtract(BigInteger.valueOf(19));
     private static final BigInteger A24 = BigInteger.valueOf(121665);
@@ -693,6 +699,32 @@ public final class WarpRegistrar {
         int colon = v.lastIndexOf(':');
         if (colon > 0 && v.indexOf(':') == colon) return v.substring(0, colon);
         return v;
+    }
+
+    /** Меняет только хост в Endpoint, порт сохраняет. Для профилей по странам. */
+    public static String retarget(String raw, String host) {
+        if (raw == null || host == null || host.isEmpty()) return raw;
+        String ep = field(raw, "Endpoint");
+        if (ep.isEmpty()) return raw;
+        int colon = ep.lastIndexOf(':');
+        String port = colon > 0 ? ep.substring(colon + 1) : String.valueOf(DEFAULT_PORT);
+        String target = host + ":" + port;
+
+        String[] lines = raw.replace("\r\n", "\n").split("\n", -1);
+        StringBuilder sb = new StringBuilder(raw.length() + 32);
+        for (String line : lines) {
+            String t = line.trim();
+            int eq = t.indexOf('=');
+            if (eq > 0 && t.substring(0, eq).trim().equalsIgnoreCase("Endpoint")) {
+                sb.append("Endpoint = ").append(target).append('\n');
+            } else {
+                sb.append(line).append('\n');
+            }
+        }
+        if (sb.length() > 0 && sb.charAt(sb.length() - 1) == '\n') {
+            sb.setLength(sb.length() - 1);
+        }
+        return sb.toString();
     }
 
     private static String nowRfc3339() {
