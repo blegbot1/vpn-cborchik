@@ -81,11 +81,17 @@ public class MainActivity extends Activity {
     private static final int REQ_WARP_FILE = 91;
 
     private static final String[] WARP_COUNTRIES = {
-            "DE", "US", "GB", "NL", "FR", "JP", "SG", "TR", "PL", "FI", "SE"
+            "DE", "US", "GB", "NL", "FR", "JP", "SG", "TR", "PL", "FI",
+            "SE", "RU", "CA", "CH", "AT", "IT", "ES", "PT", "CZ", "RO",
+            "BG", "RS", "UA", "KZ", "GE", "AM", "AE", "IL", "IN", "KR"
     };
     private static final String[] WARP_COUNTRY_NAMES = {
             "Германия", "США", "Британия", "Нидерланды", "Франция",
-            "Япония", "Сингапур", "Турция", "Польша", "Финляндия", "Швеция"
+            "Япония", "Сингапур", "Турция", "Польша", "Финляндия",
+            "Швеция", "Россия", "Канада", "Швейцария", "Австрия",
+            "Италия", "Испания", "Португалия", "Чехия", "Румыния",
+            "Болгария", "Сербия", "Украина", "Казахстан", "Грузия",
+            "Армения", "ОАЭ", "Израиль", "Индия", "Корея"
     };
 
     private static final int TAB_VPN = 0;
@@ -1843,6 +1849,58 @@ public class MainActivity extends Activity {
         getSharedPreferences(PREFS, MODE_PRIVATE).edit().putString("warp_saved", arr.toString()).apply();
     }
 
+    /** профиль создан кнопкой «ВСЕ СТРАНЫ»: имя оканчивается на страну. */
+    private static boolean isCountryWarpName(String name) {
+        if (name == null) return false;
+        for (String ru : WARP_COUNTRY_NAMES) {
+            if (name.endsWith(" " + ru)) return true;
+        }
+        return false;
+    }
+
+    /** убирает прежние страновые WARP-профили из списка и из серверов. */
+    private void pruneCountryWarps() {
+        JSONArray arr = warpEntries();
+        JSONArray next = new JSONArray();
+        for (int i = 0; i < arr.length(); i++) {
+            JSONObject o = arr.optJSONObject(i);
+            if (o == null) continue;
+            if (!isCountryWarpName(o.optString("name"))) next.put(o);
+        }
+        persistWarpEntries(next);
+        boolean changed = false;
+        for (int i = items.size() - 1; i >= 0; i--) {
+            ConfigItem it = items.get(i);
+            if (ConfigItem.TYPE_WARP.equals(it.type) && isCountryWarpName(it.name)) {
+                items.remove(i);
+                changed = true;
+            }
+        }
+        if (changed) {
+            selected = 0;
+            extraPicked = false;
+            Store.save(this, items);
+        }
+    }
+
+    /** пачка новых серверов: один Store.save и один rebuild вместо 30. */
+    private void addConfigItemsBatch(List<ConfigItem> batch) {
+        for (ConfigItem item : batch) {
+            for (int i = items.size() - 1; i >= 0; i--) {
+                ConfigItem old = items.get(i);
+                if (old.raw.equals(item.raw)
+                        || (ConfigItem.TYPE_WARP.equals(old.type) && old.name.equals(item.name))) {
+                    items.remove(i);
+                }
+            }
+        }
+        items.addAll(0, batch);
+        selected = 0;
+        extraPicked = false;
+        Store.save(this, items);
+        rebuildExtraServers();
+    }
+
     private void addWarpEntry(String raw, String name) {
         if (raw == null || raw.trim().isEmpty()) return;
         JSONArray arr = warpEntries();
@@ -1856,6 +1914,7 @@ public class MainActivity extends Activity {
                 JSONObject o = arr.optJSONObject(i);
                 if (o == null) continue;
                 if (raw.equals(o.optString("raw"))) continue;
+                if (name.equals(o.optString("name"))) continue;
                 next.put(o);
             }
         } catch (Exception ignored) {
@@ -2023,6 +2082,9 @@ public class MainActivity extends Activity {
                     cfg = WarpRegistrar.retarget(cfg,
                             WarpRegistrar.ANYCAST_HOSTS[ci % WarpRegistrar.ANYCAST_HOSTS.length]);
                 }
+                // метка страны: конфиги разных стран с одинаковым anycast-хостом
+                // иначе совпадают байт в байт и затирают друг друга
+                if (cfg != null) cfg = "# " + want + "\n" + cfg;
             } catch (Throwable t) {
                 err = t.getMessage() == null ? t.toString() : t.getMessage();
             }
@@ -2050,7 +2112,7 @@ public class MainActivity extends Activity {
 
     /**
      * Один свежий ключ + пул anycast-хостов Cloudflare = набор WARP-профилей
-     * «по странам» в списке серверов. Ключ один, поэтому не долбим API 11 раз.
+     * «по странам» в списке серверов. Ключ один, поэтому не долбим API на каждую страну.
      */
     private void generateAllWarps() {
         if (btnGenAll != null) btnGenAll.setEnabled(false);
@@ -2088,16 +2150,37 @@ public class MainActivity extends Activity {
                     return;
                 }
                 String last = null;
+                // «ВСЕ СТРАНЫ» заменяет прежние страновые профили: иначе список
+                // копит по 30 дублей при каждом нажатии
+                pruneCountryWarps();
+                JSONArray saved = warpEntries();
+                JSONArray next = new JSONArray();
+                List<ConfigItem> batch = new java.util.ArrayList<>();
                 for (int i = 0; i < WARP_COUNTRIES.length; i++) {
                     String code = WARP_COUNTRIES[i];
                     String host = WarpRegistrar.ANYCAST_HOSTS[
                             i % WarpRegistrar.ANYCAST_HOSTS.length];
-                    String cfg = WarpRegistrar.retarget(baseCfg, host);
+                    // метка страны делает конфиг уникальным: без неё профили
+                    // с одинаковым anycast-хостом совпадали и затирали друг друга
+                    String cfg = "# " + code + "\n" + WarpRegistrar.retarget(baseCfg, host);
                     String label = "WARP · " + countryFlag(code) + " " + warpCountryName(code);
                     last = cfg;
-                    addWarpEntry(cfg, label);
-                    addConfigItem(new ConfigItem(ConfigItem.TYPE_WARP, label, cfg));
+                    batch.add(new ConfigItem(ConfigItem.TYPE_WARP, label, cfg));
+                    try {
+                        next.put(new JSONObject()
+                                .put("name", label)
+                                .put("raw", cfg)
+                                .put("ts", System.currentTimeMillis()));
+                    } catch (Exception ignored) {
+                    }
                 }
+                for (int i = 0; i < saved.length(); i++) {
+                    JSONObject o = saved.optJSONObject(i);
+                    if (o != null) next.put(o);
+                }
+                persistWarpEntries(next);
+                addConfigItemsBatch(batch);
+                rebuildWarpList();
                 if (last != null) {
                     generatedWarpRaw = last;
                     saveWarp(last);
@@ -2142,7 +2225,11 @@ public class MainActivity extends Activity {
     private void addConfigItem(ConfigItem item) {
         // не плодим одинаковые строки: старую версию убираем, новую кладём наверх
         for (int i = items.size() - 1; i >= 0; i--) {
-            if (items.get(i).raw.equals(item.raw)) items.remove(i);
+            ConfigItem old = items.get(i);
+            if (old.raw.equals(item.raw)
+                    || (ConfigItem.TYPE_WARP.equals(old.type) && old.name.equals(item.name))) {
+                items.remove(i);
+            }
         }
         items.add(0, item);
         selected = 0;
