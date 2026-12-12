@@ -38,11 +38,19 @@ public final class UpdateManager {
     /** меньше этого — точно не apk, а страница ошибки. */
     private static final long MIN_APK = 64L * 1024L;
 
+    private static final int VERIFY_OK = 0;
+    private static final int VERIFY_PACKAGE = 1;
+    private static final int VERIFY_SIGNATURE = 2;
+    private static final int VERIFY_UNKNOWN = 3;
+
     public static final class Result {
         public String status = "";
         public String version = "";
+        public String downloadUrl = "";
         public boolean update = false;
         public boolean ready = false;
+        /** apk скачан, но подпись не совпала с установленной — нужна переустановка. */
+        public boolean mismatch = false;
     }
 
     public interface Cb {
@@ -71,7 +79,7 @@ public final class UpdateManager {
             } catch (Throwable t) {
                 AppLog.e(TAG, "проверка обновления", t);
                 r = new Result();
-                r.status = "обновление: ошибка — " + shortErr(t);
+                r.status = "обновления: ошибка — " + shortErr(t);
             }
             final Result out = r;
             main.post(() -> cb.onResult(out));
@@ -169,7 +177,7 @@ public final class UpdateManager {
         long last = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
                 .getLong(KEY_LAST, 0);
         if (!manual && now - last < AUTO_EVERY_MS) {
-            r.status = "обновление: проверено недавно";
+            r.status = "обновления: проверено недавно";
             return r;
         }
 
@@ -180,23 +188,32 @@ public final class UpdateManager {
         String url = null;
         long size = 0;
         JSONArray assets = rel.optJSONArray("assets");
-        if (assets != null) {
-            for (int i = 0; i < assets.length(); i++) {
+        if (assets != null)
+        {
+            String fallbackUrl = null;
+            long fallbackSize = 0;
+            for (int i = 0; i < assets.length(); i++)
+            {
                 JSONObject a = assets.optJSONObject(i);
                 if (a == null) continue;
                 String name = a.optString("name", "");
                 if (!name.toLowerCase(java.util.Locale.ROOT).endsWith(".apk")) continue;
-                url = a.optString("browser_download_url", "");
-                size = a.optLong("size", 0);
-                break;
+                String u = a.optString("browser_download_url", "");
+                long sz = a.optLong("size", 0);
+                if (u.isEmpty()) continue;
+                // в релизе бывает два одинаковых apk; берём стабильное имя,
+                // иначе первый попавшийся
+                if (fallbackUrl == null) { fallbackUrl = u; fallbackSize = sz; }
+                if (name.equalsIgnoreCase("vpn-cborchik.apk")) { url = u; size = sz; break; }
             }
+            if (url == null) { url = fallbackUrl; size = fallbackSize; }
         }
         if (url == null || url.isEmpty()) {
-            r.status = "обновление: в " + tag + " нет apk";
+            r.status = "обновления: в " + tag + " нет apk";
             return r;
         }
         if (!newer(tag, BuildConfig.VERSION_NAME)) {
-            r.status = "обновление: последняя версия " + tag;
+            r.status = "обновления: последняя версия " + tag;
             markChecked(ctx, now);
             return r;
         }
@@ -209,16 +226,16 @@ public final class UpdateManager {
         // раза) — не тянем 80 МБ заново
         if (dst.exists() && dst.length() >= MIN_APK && tag.equals(sp.getString(KEY_CACHED, ""))) {
             r.ready = true;
-            r.status = "обновление: " + tag + " скачано";
+            r.status = "обновления: " + tag + " скачано";
             markChecked(ctx, now);
             return r;
         }
         // авто-проверка не качает apk по мобильной сети: только сообщаем
         if (!manual && isMetered(ctx)) {
-            r.status = "обновление: доступно " + tag + " (скачаю по wi-fi)";
+            r.status = "обновления: доступно " + tag + " (скачаю по wi-fi)";
             return r;
         }
-        r.status = "обновление: качаю " + tag
+        r.status = "обновления: качаю " + tag
                 + (size > 0 ? " (" + (size / 1024 / 1024) + " МБ)" : "");
         AppLog.i(TAG, "качаю " + tag + " " + url);
         download(url, dst);
@@ -227,13 +244,28 @@ public final class UpdateManager {
             dst.delete();
             throw new IOException("файл не похож на apk: " + len + " байт");
         }
-        if (!verifyApk(ctx, dst)) {
+        int verdict = verifyApk(ctx, dst);
+        if (verdict != VERIFY_OK) {
             dst.delete();
-            throw new IOException("apk не нашего пакета или подписи — отказ");
+            sp.edit().remove(KEY_CACHED).apply();
+            r.update = true;
+            r.version = tag;
+            r.downloadUrl = url;
+            r.mismatch = (verdict == VERIFY_SIGNATURE);
+            if (verdict == VERIFY_SIGNATURE) {
+                r.status = "обновления: " + tag + " — нужна переустановка (подпись изменилась)";
+            } else if (verdict == VERIFY_PACKAGE) {
+                r.status = "обновления: " + tag + " — apk другого пакета";
+            } else {
+                r.status = "обновления: " + tag + " — не удалось проверить apk";
+            }
+            AppLog.w(TAG, "apk отклонён: " + r.status);
+            markChecked(ctx, now);
+            return r;
         }
         sp.edit().putString(KEY_CACHED, tag).apply();
         r.ready = true;
-        r.status = "обновление: " + tag + " скачано";
+        r.status = "обновления: " + tag + " скачано";
         markChecked(ctx, now);
         AppLog.i(TAG, "готово: " + dst + " (" + len + " байт)");
         return r;
@@ -244,31 +276,75 @@ public final class UpdateManager {
                 .edit().putLong(KEY_LAST, now).apply();
     }
 
-    /** apk должен быть нашим пакетом и той же подписью, иначе — подмена. */
-    private static boolean verifyApk(Context ctx, File apk) {
+    /**
+     * apk должен быть нашим пакетом и подписан тем же ключом, иначе — подмена.
+     * На API 28+ берём signingInfo (v2/v3), на старых — v1-подписи.
+     * Возвращает VERIFY_*: важно отличить «другой пакет» от «другая подпись»,
+     * иначе после смены ключа юзер видит бесполезное «отказ» вместо
+     * инструкции переустановить приложение.
+     */
+    private static int verifyApk(Context ctx, File apk) {
         try {
             android.content.pm.PackageManager pm = ctx.getPackageManager();
-            android.content.pm.PackageInfo mine = pm.getPackageInfo(ctx.getPackageName(),
-                    android.content.pm.PackageManager.GET_SIGNATURES);
-            android.content.pm.PackageInfo info = pm.getPackageArchiveInfo(
-                    apk.getAbsolutePath(), android.content.pm.PackageManager.GET_SIGNATURES);
-            if (info == null || info.signatures == null || mine.signatures == null
-                    || mine.signatures.length == 0) {
-                return false;
+            android.content.pm.PackageInfo mine;
+            android.content.pm.PackageInfo info;
+            String[] want;
+            String[] got;
+            if (Build.VERSION.SDK_INT >= 28) {
+                mine = pm.getPackageInfo(ctx.getPackageName(),
+                        android.content.pm.PackageManager.GET_SIGNING_CERTIFICATES);
+                info = pm.getPackageArchiveInfo(apk.getAbsolutePath(),
+                        android.content.pm.PackageManager.GET_SIGNING_CERTIFICATES);
+                if (info == null || mine == null
+                        || mine.signingInfo == null || info.signingInfo == null) {
+                    return VERIFY_UNKNOWN;
+                }
+                want = digests(mine.signingInfo.getApkContentsSigners());
+                got = digests(info.signingInfo.getApkContentsSigners());
+            } else {
+                mine = pm.getPackageInfo(ctx.getPackageName(),
+                        android.content.pm.PackageManager.GET_SIGNATURES);
+                info = pm.getPackageArchiveInfo(apk.getAbsolutePath(),
+                        android.content.pm.PackageManager.GET_SIGNATURES);
+                if (info == null || mine == null
+                        || mine.signatures == null || info.signatures == null) {
+                    return VERIFY_UNKNOWN;
+                }
+                want = digests(mine.signatures);
+                got = digests(info.signatures);
             }
-            if (!ctx.getPackageName().equals(info.packageName)) return false;
-            java.util.HashSet<String> want = new java.util.HashSet<>();
-            for (android.content.pm.Signature s : mine.signatures) {
-                if (s != null) want.add(s.toCharsString());
+            if (!ctx.getPackageName().equals(info.packageName)) return VERIFY_PACKAGE;
+            if (want == null || got == null || want.length == 0 || got.length == 0) {
+                return VERIFY_UNKNOWN;
             }
-            for (android.content.pm.Signature s : info.signatures) {
-                if (s == null || !want.contains(s.toCharsString())) return false;
+            java.util.HashSet<String> set = new java.util.HashSet<>();
+            for (String s : want) set.add(s);
+            for (String s : got) {
+                if (s == null || !set.contains(s)) return VERIFY_SIGNATURE;
             }
-            return true;
+            return VERIFY_OK;
         } catch (Throwable t) {
             AppLog.w(TAG, "проверка apk: " + t);
-            return false;
+            return VERIFY_UNKNOWN;
         }
+    }
+
+    private static String[] digests(android.content.pm.Signature[] sigs) {
+        if (sigs == null) return null;
+        String[] out = new String[sigs.length];
+        for (int i = 0; i < sigs.length; i++) {
+            if (sigs[i] == null) continue;
+            try {
+                java.security.MessageDigest md = java.security.MessageDigest.getInstance("SHA-256");
+                byte[] h = md.digest(sigs[i].toByteArray());
+                StringBuilder sb = new StringBuilder(h.length * 2);
+                for (byte b : h) sb.append(String.format("%02x", b));
+                out[i] = sb.toString();
+            } catch (Throwable t) {
+                out[i] = null;
+            }
+        }
+        return out;
     }
 
     private static boolean isMetered(Context ctx) {

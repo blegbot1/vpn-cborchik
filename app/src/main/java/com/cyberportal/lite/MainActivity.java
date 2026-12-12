@@ -2588,14 +2588,14 @@ public class MainActivity extends Activity {
         }
     }
 
-    /** Проверка последнего релиза на GitHub: качает apk и предлагает установку. */
+    /** Проверка последнего релиза: качает apk и предлагает установку. */
     private void checkUpdates(boolean manual) {
         if (updateBusy) {
-            if (manual) toast("обновление уже проверяется");
+            if (manual) toast("обновления уже проверяются");
             return;
         }
         updateBusy = true;
-        if (updateStatus != null) updateStatus.setText("обновление: проверка...");
+        if (updateStatus != null) updateStatus.setText("обновления: проверка...");
         if (manual) toast("проверяю обновления...");
         UpdateManager.check(this, manual, r -> {
             updateBusy = false;
@@ -2603,6 +2603,8 @@ public class MainActivity extends Activity {
             AppLog.i("CPLite/UI", r.status);
             if (r.ready) {
                 promptInstall(r.version);
+            } else if (r.mismatch) {
+                if (manual) promptReinstall(r.version, r.downloadUrl);
             } else if (manual && !r.update) {
                 toast(r.status);
             }
@@ -2612,8 +2614,8 @@ public class MainActivity extends Activity {
     private void promptInstall(String version) {
         if (isFinishing() || isDestroyed()) return;
         new android.app.AlertDialog.Builder(this)
-                .setTitle("обновление " + version)
-                .setMessage("новый apk скачан с github. установить сейчас?")
+                .setTitle("обновления " + version)
+                .setMessage("новый apk уже скачан. установить сейчас?")
                 .setNegativeButton("ПОЗЖЕ", (d, w) -> { })
                 .setPositiveButton("УСТАНОВИТЬ", (d, w) -> {
                     if (!UpdateManager.install(this)) {
@@ -2621,6 +2623,49 @@ public class MainActivity extends Activity {
                     }
                 })
                 .show();
+    }
+
+    /**
+     * Старая версия подписана другим ключом: система не даст поставить apk
+     * поверх неё. Единственный путь — скачать apk, удалить приложение,
+     * поставить заново. Кнопки дают сделать это без поиска по сайту.
+     */
+    private void promptReinstall(String version, String url) {
+        if (isFinishing() || isDestroyed()) return;
+        new android.app.AlertDialog.Builder(this)
+                .setTitle("обновления " + version)
+                .setMessage("версия подписана другим ключом, обновление поверх неё невозможно.\n\n"
+                        + "1. скачай новый apk\n"
+                        + "2. удали это приложение\n"
+                        + "3. установи скачанный apk")
+                .setNegativeButton("ПОЗЖЕ", (d, w) -> { })
+                .setNeutralButton("УДАЛИТЬ", (d, w) -> uninstallSelf())
+                .setPositiveButton("СКАЧАТЬ APK", (d, w) -> openApkPage(url))
+                .show();
+    }
+
+    private void openApkPage(String url) {
+        try {
+            Intent i = new Intent(Intent.ACTION_VIEW, android.net.Uri.parse(url));
+            i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            startActivity(i);
+            toast("скачай apk, потом удали это приложение");
+        } catch (Throwable t) {
+            AppLog.w("CPLite/UI", "открыть apk: " + t);
+            toast("не открылось — скачай apk вручную");
+        }
+    }
+
+    private void uninstallSelf() {
+        try {
+            Intent i = new Intent(Intent.ACTION_UNINSTALL_PACKAGE,
+                    android.net.Uri.parse("package:" + getPackageName()));
+            i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            startActivity(i);
+        } catch (Throwable t) {
+            AppLog.w("CPLite/UI", "удаление: " + t);
+            toast("удали приложение через настройки");
+        }
     }
 
     @Override

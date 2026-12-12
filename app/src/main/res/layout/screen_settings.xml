@@ -59,7 +59,7 @@
             android:gravity="center"
             android:paddingStart="14dp"
             android:paddingEnd="14dp"
-            android:text="ОБНОВИТЬ С GITHUB"
+            android:text="ОБНОВИТЬ"
             android:textColor="#ff8ac8a8"
             android:textSize="10sp"
             android:textStyle="bold" />
@@ -72,7 +72,7 @@
             android:layout_weight="1"
             android:fontFamily="monospace"
             android:maxLines="2"
-            android:text="обновление: авто"
+            android:text="обновления: авто"
             android:textColor="#ff6a7278"
             android:textSize="9sp" />
     </LinearLayout>
