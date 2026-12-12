@@ -237,14 +237,8 @@ public class EngineVpnService extends VpnService {
             b.addDnsServer("1.1.1.1");
             b.addAddress(TUN_ADDR6, TUN_PREFIX6);
             b.addDnsServer("2606:4700:4700::1111");
-            boolean split = SplitTunnel.enabled(this);
-            if (split) {
-                SplitTunnel.applyRoutes(b, null);
-                AppLog.i(TAG, "умный туннель: только заблокированные префиксы");
-            } else {
-                b.addRoute("0.0.0.0", 0);
-                b.addRoute("::", 0);
-            }
+            b.addRoute("0.0.0.0", 0);
+            b.addRoute("::", 0);
             try {
                 b.addDisallowedApplication(getPackageName());
             } catch (Exception ignored) {
