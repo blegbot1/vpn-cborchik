@@ -980,17 +980,17 @@ public class MainActivity extends Activity {
         LinearLayout row = new LinearLayout(ctx);
         row.setOrientation(LinearLayout.HORIZONTAL);
         row.setLayoutParams(new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-        row.setPadding(dp(12), dp(11), dp(12), dp(11));
+        row.setPadding(dp(12), dp(13), dp(12), dp(13));
         row.setBackgroundResource(R.drawable.mode_tile_bg);
         row.setClickable(true);
         row.setFocusable(true);
 
         TextView flag = new TextView(ctx);
-        LinearLayout.LayoutParams fp = new LinearLayout.LayoutParams(dp(36), dp(36));
+        LinearLayout.LayoutParams fp = new LinearLayout.LayoutParams(dp(40), dp(40));
         fp.setMarginEnd(dp(12));
         flag.setLayoutParams(fp);
         flag.setText(countryFlag(tagBase(key)));
-        flag.setTextSize(24);
+        flag.setTextSize(26);
         flag.setGravity(Gravity.CENTER);
         row.addView(flag);
 
@@ -999,7 +999,7 @@ public class MainActivity extends Activity {
         name.setLayoutParams(np);
         name.setText(title);
         name.setTextColor(Color.parseColor("#E8F4F6"));
-        name.setTextSize(15);
+        name.setTextSize(17);
         name.setTypeface(TF_MONO_BOLD);
         name.setMaxLines(1);
         name.setEllipsize(TextUtils.TruncateAt.END);
@@ -1122,18 +1122,18 @@ public class MainActivity extends Activity {
             row.setOrientation(LinearLayout.HORIZONTAL);
             row.setLayoutParams(new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-            row.setPadding(dp(10), dp(9), dp(10), dp(9));
+            row.setPadding(dp(10), dp(12), dp(10), dp(12));
             row.setBackgroundResource(R.drawable.mode_tile_bg);
             row.setSelected(i == selected);
             row.setClickable(true);
             row.setFocusable(true);
 
             TextView flag = new TextView(this);
-            LinearLayout.LayoutParams fp = new LinearLayout.LayoutParams(dp(34), dp(34));
+            LinearLayout.LayoutParams fp = new LinearLayout.LayoutParams(dp(38), dp(38));
             fp.setMarginEnd(dp(10));
             flag.setLayoutParams(fp);
             flag.setText(code == null ? "\uD83C\uDF10" : countryFlag(code));
-            flag.setTextSize(22);
+            flag.setTextSize(24);
             flag.setGravity(Gravity.CENTER);
             row.addView(flag);
 
@@ -1146,7 +1146,7 @@ public class MainActivity extends Activity {
             String where = code == null ? "Сервер" : countryName(code, new Locale("ru"));
             title.setText(where + "   ·   " + itemProtocol(item));
             title.setTextColor(0xFFE8F4F6);
-            title.setTextSize(13);
+            title.setTextSize(16);
             title.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
             title.setMaxLines(1);
             title.setEllipsize(TextUtils.TruncateAt.END);
@@ -1162,7 +1162,7 @@ public class MainActivity extends Activity {
             }
             sub.setText(tail);
             sub.setTextColor(0xFF7A9098);
-            sub.setTextSize(10);
+            sub.setTextSize(12);
             sub.setTypeface(Typeface.MONOSPACE);
             sub.setMaxLines(1);
             sub.setEllipsize(TextUtils.TruncateAt.END);

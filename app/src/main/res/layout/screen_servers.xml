@@ -97,7 +97,7 @@
                     android:letterSpacing="0.12"
                     android:text="ВСЕ СЕРВЕРЫ"
                     android:textColor="#ff8aa0b0"
-                    android:textSize="11sp"
+                    android:textSize="13sp"
                     android:textStyle="bold" />
 
                 <TextView
@@ -108,13 +108,13 @@
                     android:clickable="true"
                     android:focusable="true"
                     android:fontFamily="monospace"
-                    android:paddingStart="10dp"
-                    android:paddingTop="6dp"
-                    android:paddingEnd="10dp"
-                    android:paddingBottom="6dp"
+                    android:paddingStart="14dp"
+                    android:paddingTop="9dp"
+                    android:paddingEnd="14dp"
+                    android:paddingBottom="9dp"
                     android:text="ПИНГ ВСЕХ"
                     android:textColor="#ff8ac8a8"
-                    android:textSize="10sp" />
+                    android:textSize="13sp" />
             </LinearLayout>
 
             <TextView
@@ -125,7 +125,7 @@
                 android:fontFamily="monospace"
                 android:text="свои конфиги — во вкладке WARP"
                 android:textColor="#ff5d666b"
-                android:textSize="10sp" />
+                android:textSize="12sp" />
 
             <LinearLayout
                 android:id="@+id/extra_server_container"
@@ -155,7 +155,7 @@
                 android:fontFamily="monospace"
                 android:paddingStart="4dp"
                 android:paddingBottom="4dp"
-                android:text="БЫСТРЫЙ ВЫБОР СТРАНЫ (ДВИЖОК)"
+                android:text="БЫСТРЫЙ ВЫБОР СТРАНЫ"
                 android:textColor="#ff5d666b"
                 android:textSize="10sp" />
 
@@ -314,7 +314,7 @@
                     android:paddingStart="4dp"
                     android:text="Страны"
                     android:textColor="#ff5d666b"
-                    android:textSize="10sp" />
+                    android:textSize="12sp" />
 
                 <TextView
                     android:id="@+id/btn_random_server"
@@ -324,13 +324,13 @@
                     android:clickable="true"
                     android:focusable="true"
                     android:fontFamily="monospace"
-                    android:paddingStart="10dp"
-                    android:paddingTop="6dp"
-                    android:paddingEnd="10dp"
-                    android:paddingBottom="6dp"
+                    android:paddingStart="14dp"
+                    android:paddingTop="9dp"
+                    android:paddingEnd="14dp"
+                    android:paddingBottom="9dp"
                     android:text="🎲 СЛУЧАЙНЫЙ"
                     android:textColor="#ff8ac8a8"
-                    android:textSize="10sp" />
+                    android:textSize="13sp" />
             </LinearLayout>
 
             <LinearLayout
