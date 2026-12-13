@@ -83,13 +83,13 @@ public class MainActivity extends Activity {
 
     private static final String[] WARP_COUNTRIES = {
             "DE", "US", "GB", "NL", "FR", "JP", "SG", "TR", "PL", "FI",
-            "SE", "RU", "CA", "CH", "AT", "IT", "ES", "PT", "CZ", "RO",
+            "SE", "NO", "CA", "CH", "AT", "IT", "ES", "PT", "CZ", "RO",
             "BG", "RS", "UA", "KZ", "GE", "AM", "AE", "IL", "IN", "KR"
     };
     private static final String[] WARP_COUNTRY_NAMES = {
             "Германия", "США", "Британия", "Нидерланды", "Франция",
             "Япония", "Сингапур", "Турция", "Польша", "Финляндия",
-            "Швеция", "Россия", "Канада", "Швейцария", "Австрия",
+            "Швеция", "Норвегия", "Канада", "Швейцария", "Австрия",
             "Италия", "Испания", "Португалия", "Чехия", "Румыния",
             "Болгария", "Сербия", "Украина", "Казахстан", "Грузия",
             "Армения", "ОАЭ", "Израиль", "Индия", "Корея"
@@ -2152,7 +2152,15 @@ public class MainActivity extends Activity {
      * пробуем снова на следующем холодном старте. */
     private void maybeAutoGenCountries() {
         SharedPreferences p = getSharedPreferences(PREFS, MODE_PRIVATE);
-        if (p.getBoolean("warp_auto_gen", false)) return;
+        // 2.8: Россия убрана, Норвегия добавлена. У кого уже есть 30 стран,
+        // одной не хватает — пересобираем набор целиком.
+        boolean migrated = pruneRussiaWarps();
+        if (p.getBoolean("warp_auto_gen", false)) {
+            if (!migrated) return;
+            appendLog("миграция стран: Россия → Норвегия");
+            generateAllWarps();
+            return;
+        }
         JSONArray entries = warpEntries();
         for (int i = 0; i < entries.length(); i++) {
             JSONObject o = entries.optJSONObject(i);
@@ -2163,6 +2171,33 @@ public class MainActivity extends Activity {
         }
         appendLog("первый запуск: готовлю 30 стран WARP");
         generateAllWarps();
+    }
+
+    /** выкидывает старые профили «WARP · Россия» из списка и серверов. */
+    private boolean pruneRussiaWarps() {
+        JSONArray arr = warpEntries();
+        JSONArray next = new JSONArray();
+        boolean changed = false;
+        for (int i = 0; i < arr.length(); i++) {
+            JSONObject o = arr.optJSONObject(i);
+            if (o == null) continue;
+            if (o.optString("name", "").endsWith(" Россия")) { changed = true; continue; }
+            next.put(o);
+        }
+        if (changed) persistWarpEntries(next);
+        for (int i = items.size() - 1; i >= 0; i--) {
+            ConfigItem it = items.get(i);
+            if (ConfigItem.TYPE_WARP.equals(it.type) && it.name.endsWith(" Россия")) {
+                items.remove(i);
+                changed = true;
+            }
+        }
+        if (changed) {
+            selected = 0;
+            extraPicked = false;
+            Store.save(this, items);
+        }
+        return changed;
     }
 
     /**
