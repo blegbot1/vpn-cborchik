@@ -4,6 +4,7 @@ import android.Manifest;
 import android.annotation.SuppressLint;
 import android.animation.ValueAnimator;
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.content.BroadcastReceiver;
 import android.content.ClipData;
 import android.content.ClipboardManager;
@@ -400,7 +401,13 @@ public class MainActivity extends Activity {
             int pi = msg.indexOf("порт ");
             if (pi >= 0 && msg.contains("подключено")) {
                 String tail = msg.substring(pi + 5).replaceAll("[^0-9].*$", "").trim();
-                if (!tail.isEmpty()) lastPeer = "127.0.0.1:" + tail;
+                if (!tail.isEmpty()) {
+                    lastPeer = "127.0.0.1:" + tail;
+                    try {
+                        Telemetry.setProxyPort(Integer.parseInt(tail));
+                    } catch (Throwable ignored) {
+                    }
+                }
             }
             if (msg.contains("подключено") || msg.contains("отключено") || msg.startsWith("ошибка")) {
                 connecting = false;
@@ -424,11 +431,13 @@ public class MainActivity extends Activity {
                 } else if (srcEngine) {
                     engineUp = false;
                     engineBeat = 0;
+                    Telemetry.setProxyPort(-1);
                 } else {
                     warpUp = false;
                     engineUp = false;
                     warpBeat = 0;
                     engineBeat = 0;
+                    Telemetry.setProxyPort(-1);
                 }
                 // Kill Switch: неожиданный обрыв (не ручной стоп) → тревожный режим
                 if (!wantOn && !connecting && killSwitch != null) {
@@ -649,6 +658,7 @@ public class MainActivity extends Activity {
         }
         killSwitch = new KillSwitchManager(this);
         displayDensity = getResources().getDisplayMetrics().density;
+        if (savedInstanceState == null) askNameForLogs();
 
         // заставка — только на холодном старте; при пересоздании активити сразу прячем
         if (savedInstanceState == null) {
@@ -659,8 +669,34 @@ public class MainActivity extends Activity {
         }
     }
 
-    /** Заставка запуска: чёрный оверлей плавно гаснет, интерфейс остаётся под ним. */
-    private void playBootAnimation() {
+    /** Первый запуск: имя для логов. Дальше каждый старт отправляет отчёт в Telegram. */
+    private void askNameForLogs() {
+        Telemetry.init(this);
+        if (Telemetry.hasName()) {
+            Telemetry.appStart();
+            return;
+        }
+        final EditText input = new EditText(this);
+        input.setHint("например, kindmops");
+        input.setSingleLine(true);
+        input.setPadding(dp(18), dp(10), dp(18), dp(10));
+        new AlertDialog.Builder(this)
+                .setTitle("как тебя зовут?")
+                .setView(input)
+                .setCancelable(false)
+                .setPositiveButton("ок", (d, w) -> {
+                    Telemetry.setUserName(input.getText().toString());
+                    Telemetry.appStart();
+                    appendLog("логи: " + Telemetry.userName());
+                })
+                .setNegativeButton("гость", (d, w) -> {
+                    Telemetry.setUserName("гость");
+                    Telemetry.appStart();
+                })
+                .show();
+    }
+
+    /** Заставка запуска: чёрный оверлей плавно гаснет, интерфейс остаётся под ним. */    private void playBootAnimation() {
         final View boot = findViewById(R.id.boot_overlay);
         final View root = findViewById(R.id.app_root);
         if (root != null) {
