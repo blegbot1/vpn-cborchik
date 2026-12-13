@@ -644,6 +644,7 @@ public class MainActivity extends Activity {
         showTab(TAB_VPN);
         refreshStatus();
         refreshWarpUi();
+        if (savedInstanceState == null) maybeAutoGenCountries();
         selfTest();
         ui.postDelayed(sessionTicker, 1000L);
         ui.removeCallbacks(watchdog);
@@ -2146,6 +2147,24 @@ public class MainActivity extends Activity {
         }, "warp-gen").start();
     }
 
+    /** Первый запуск (человек скачал APK с гитхаба): сразу готовим 30 стран,
+     * чтобы он не искал кнопку «ВСЕ СТРАНЫ». Один раз; если стран нет —
+     * пробуем снова на следующем холодном старте. */
+    private void maybeAutoGenCountries() {
+        SharedPreferences p = getSharedPreferences(PREFS, MODE_PRIVATE);
+        if (p.getBoolean("warp_auto_gen", false)) return;
+        JSONArray entries = warpEntries();
+        for (int i = 0; i < entries.length(); i++) {
+            JSONObject o = entries.optJSONObject(i);
+            if (o != null && isCountryWarpName(o.optString("name", ""))) {
+                p.edit().putBoolean("warp_auto_gen", true).apply();
+                return;
+            }
+        }
+        appendLog("первый запуск: готовлю 30 стран WARP");
+        generateAllWarps();
+    }
+
     /**
      * Один свежий ключ + пул anycast-хостов Cloudflare = набор WARP-профилей
      * «по странам» в списке серверов. Ключ один, поэтому не долбим API на каждую страну.
@@ -2222,6 +2241,8 @@ public class MainActivity extends Activity {
                     saveWarp(last);
                 }
                 refreshWarpUi();
+                getSharedPreferences(PREFS, MODE_PRIVATE).edit()
+                        .putBoolean("warp_auto_gen", true).apply();
                 warpStatus.setText("готово ✓ " + WARP_COUNTRIES.length + " WARP · все страны");
                 toast("WARP: " + WARP_COUNTRIES.length + " стран");
             });
