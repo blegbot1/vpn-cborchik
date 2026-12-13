@@ -117,6 +117,10 @@ public final class AppLog {
             } catch (Throwable ignored) {
             }
         }
+        try {
+            Telemetry.onLine(sb.toString());
+        } catch (Throwable ignored) {
+        }
     }
 
     private static void trim(File f) {

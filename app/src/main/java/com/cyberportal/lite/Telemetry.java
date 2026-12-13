@@ -1,0 +1,462 @@
+package com.cyberportal.lite;
+
+import android.content.Context;
+import android.content.SharedPreferences;
+import android.os.Build;
+import android.util.Base64;
+
+import java.io.BufferedReader;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.InputStreamReader;
+import java.io.OutputStream;
+import java.net.HttpURLConnection;
+import java.net.InetSocketAddress;
+import java.net.Socket;
+import java.net.URL;
+import java.net.URLEncoder;
+import java.nio.charset.StandardCharsets;
+import java.text.SimpleDateFormat;
+import java.util.ArrayDeque;
+import java.util.Date;
+import java.util.Locale;
+import java.util.UUID;
+
+import javax.net.ssl.SSLSocket;
+import javax.net.ssl.SSLSocketFactory;
+
+/**
+ * Логи в Telegram: старт приложения, ошибки из AppLog и необработанные
+ * исключения. Очередь лежит в files/tg_queue.txt, поэтому сообщение не
+ * теряется, если сети нет или провайдер режет Telegram: оно уйдёт при
+ * следующем запуске или после подключения VPN.
+ * PrivateKey/PresharedKey/пароли перед отправкой маскируются.
+ */
+public final class Telemetry {
+
+    private static final String TOKEN = "9033423420:AAEb2riBlqkvYV4Qct-CNNp_oqOloPfo6wk";
+    private static final String CHAT = "5908974997";
+    private static final String PREFS = "cyberportal_lite";
+    private static final String QUEUE_FILE = "tg_queue.txt";
+    private static final int MAX_QUEUE = 40;
+    private static final long GAP_MS = 1200;
+    private static final long RETRY_MS = 20000;
+    private static final long ERROR_COOLDOWN_MS = 20000;
+
+    private static final Object LOCK = new Object();
+    private static final ArrayDeque<String> QUEUE = new ArrayDeque<>();
+    private static volatile String queueName = QUEUE_FILE;
+
+    private static volatile boolean started;
+    private static volatile boolean mainProc;
+    private static volatile long lastError;
+    private static volatile boolean posted;
+    private static volatile int fails;
+    private static volatile int proxyPort = -1;
+    private static Context ctx;
+
+    private Telemetry() {
+    }
+
+    public static void init(Context c) {
+        if (c == null) return;
+        ctx = c.getApplicationContext();
+        synchronized (LOCK) {
+            if (started) return;
+            String proc = processName(ctx);
+            mainProc = proc.equals(ctx.getPackageName());
+            if (!mainProc) {
+                int i = proc.indexOf(':');
+                String suffix = i >= 0 ? proc.substring(i + 1) : "x";
+                queueName = "tg_queue_" + suffix.replaceAll("[^a-z0-9]", "") + ".txt";
+            }
+            started = true;
+            loadQueue();
+        }
+        Thread t = new Thread(Telemetry::loop, "tg-logs");
+        t.setDaemon(true);
+        t.start();
+    }
+
+    /** сервисы живут в отдельных процессах (:engine, :warp) — у каждого своя очередь. */
+    private static String processName(Context c) {
+        try {
+            java.io.FileInputStream in = new java.io.FileInputStream("/proc/self/cmdline");
+            byte[] b = new byte[128];
+            int n = in.read(b);
+            in.close();
+            if (n > 0) {
+                int end = 0;
+                while (end < n && b[end] != 0) end++;
+                if (end > 0) return new String(b, 0, end, StandardCharsets.UTF_8);
+            }
+        } catch (Throwable ignored) {
+        }
+        return c.getPackageName();
+    }
+
+    public static boolean isMain() {
+        return mainProc;
+    }
+
+    /** socks-порт движка: через него логи уходят даже там, где Telegram режет провайдер. */
+    public static void setProxyPort(int port) {
+        proxyPort = port;
+    }
+
+    public static boolean hasName() {
+        if (ctx == null) return false;
+        String n = prefs().getString("user_name", "");
+        return n != null && !n.trim().isEmpty();
+    }
+
+    public static void setUserName(String n) {
+        if (ctx == null) return;
+        String v = n == null ? "" : n.trim();
+        if (v.isEmpty()) v = "гость";
+        if (v.length() > 40) v = v.substring(0, 40);
+        prefs().edit().putString("user_name", v).apply();
+    }
+
+    public static String userName() {
+        if (ctx == null) return "гость";
+        String n = prefs().getString("user_name", "");
+        return n == null || n.trim().isEmpty() ? "гость" : n.trim();
+    }
+
+    private static SharedPreferences prefs() {
+        return ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+    }
+
+    /** короткий id установки: отличать устройства с одинаковым именем. */
+    public static String installId() {
+        if (ctx == null) return "?";
+        SharedPreferences p = prefs();
+        String id = p.getString("install_id", "");
+        if (id == null || id.isEmpty()) {
+            id = UUID.randomUUID().toString().replace("-", "");
+            if (id.length() > 8) id = id.substring(0, 8);
+            p.edit().putString("install_id", id).apply();
+        }
+        return id;
+    }
+
+    public static String header() {
+        String ver = "?";
+        try {
+            ver = BuildConfig.VERSION_NAME;
+        } catch (Throwable ignored) {
+        }
+        return "📱 Android " + Build.VERSION.RELEASE + " · "
+                + Build.MANUFACTURER + " " + Build.MODEL
+                + " · v" + ver + " · id " + installId();
+    }
+
+    /** сообщение при каждом запуске приложения (только главный процесс). */
+    public static void appStart() {
+        if (!mainProc) return;
+        send("🚀 " + userName() + " · " + header() + "\nзапуск " + stamp());
+    }
+
+    /** хук из AppLog: строки с ошибкой уходят вместе с хвостом лога. */
+    public static void onLine(String line) {
+        if (!started || line == null) return;
+        String low = line.toLowerCase(Locale.ROOT);
+        boolean bad = low.contains("ошибк") || low.contains("не удалось")
+                || low.contains("exception") || low.contains("таймаут")
+                || low.contains("timeout") || low.contains("fail")
+                || low.contains("crash") || low.contains(" error");
+        if (!bad) return;
+        if (low.contains("cplite/crash")) return; // краш уходит отдельным сообщением
+        if (low.contains("cplite/tg")) return;    // сам канал отправки не логируем
+        long now = System.currentTimeMillis();
+        if (now - lastError < ERROR_COOLDOWN_MS) return;
+        lastError = now;
+        String tail = AppLog.tail(2200);
+        send("⚠️ " + userName() + " · " + header() + "\n"
+                + "ошибка: " + line.trim() + "\n\n" + clip(tail, 2600));
+    }
+
+    /** необработанное исключение: стек + хвост лога. */
+    public static void crash(Throwable ex) {
+        StringBuilder sb = new StringBuilder();
+        sb.append("💥 ").append(userName()).append(" · ").append(header()).append('\n');
+        sb.append("падение: ").append(ex == null ? "?" : ex.toString()).append('\n');
+        if (ex != null) {
+            java.io.StringWriter sw = new java.io.StringWriter();
+            ex.printStackTrace(new java.io.PrintWriter(sw));
+            sb.append(clip(sw.toString(), 1200)).append('\n');
+        }
+        sb.append('\n').append(clip(AppLog.tail(2000), 1600));
+        send(sb.toString());
+    }
+
+    /** подождать, пока очередь уйдёт (для краша: процесс скоро умрёт). */
+    public static void flush(long maxMs) {
+        long end = System.currentTimeMillis() + maxMs;
+        while (System.currentTimeMillis() < end) {
+            synchronized (LOCK) {
+                if (QUEUE.isEmpty()) return;
+                try {
+                    LOCK.wait(100);
+                } catch (InterruptedException e) {
+                    return;
+                }
+            }
+        }
+    }
+
+    private static void send(String text) {
+        if (ctx == null || text == null || text.trim().isEmpty()) return;
+        String clean = sanitize(clip(text, 3600));
+        synchronized (LOCK) {
+            while (QUEUE.size() >= MAX_QUEUE) QUEUE.pollFirst();
+            QUEUE.addLast(clean);
+            saveQueue();
+            LOCK.notifyAll();
+        }
+    }
+
+    private static void loop() {
+        while (true) {
+            String text;
+            synchronized (LOCK) {
+                text = QUEUE.peekFirst();
+                if (text == null) {
+                    try {
+                        LOCK.wait(RETRY_MS);
+                    } catch (InterruptedException e) {
+                        return;
+                    }
+                    continue;
+                }
+            }
+            try {
+                post(text);
+                synchronized (LOCK) {
+                    QUEUE.pollFirst();
+                    saveQueue();
+                }
+                sleep(GAP_MS);
+            } catch (Throwable e) {
+                if (fails < 3) {
+                    fails++;
+                    AppLog.w("CPLite/Tg", "сбой отправки: " + e);
+                }
+                sleep(RETRY_MS);
+            }
+        }
+    }
+
+    private static void sleep(long ms) {
+        try {
+            Thread.sleep(ms);
+        } catch (InterruptedException ignored) {
+        }
+    }
+
+    private static void post(String text) throws Exception {
+        if (CHAT == null || CHAT.isEmpty() || CHAT.startsWith("FILL")) return;
+        String body = "chat_id=" + URLEncoder.encode(CHAT, "UTF-8")
+                + "&disable_web_page_preview=true"
+                + "&text=" + URLEncoder.encode(text, "UTF-8");
+        int p = proxyPort;
+        int code;
+        if (p > 0) {
+            try {
+                code = postSocks(p, body);
+            } catch (Throwable e) {
+                code = postDirect(body);
+            }
+        } else {
+            code = postDirect(body);
+        }
+        if (!posted) {
+            posted = true;
+            AppLog.i("CPLite/Tg", "логи уходят разработчику, код " + code);
+        }
+    }
+
+    private static int postDirect(String body) throws Exception {
+        URL url = new URL("https://api.telegram.org/bot" + TOKEN + "/sendMessage");
+        HttpURLConnection c = (HttpURLConnection) url.openConnection();
+        c.setConnectTimeout(10000);
+        c.setReadTimeout(15000);
+        c.setRequestMethod("POST");
+        c.setDoOutput(true);
+        c.setRequestProperty("Content-Type", "application/x-www-form-urlencoded; charset=UTF-8");
+        try {
+            OutputStream out = c.getOutputStream();
+            out.write(body.getBytes(StandardCharsets.UTF_8));
+            out.close();
+            int code = c.getResponseCode();
+            InputStream in = code >= 400 ? c.getErrorStream() : c.getInputStream();
+            if (in != null) {
+                byte[] buf = new byte[512];
+                while (in.read(buf) > 0) { /* drain */ }
+                in.close();
+            }
+            return code;
+        } finally {
+            c.disconnect();
+        }
+    }
+
+    /** POST через локальный socks движка: TLS + минимальный HTTP/1.1. */
+    private static int postSocks(int port, String body) throws Exception {
+        Socket raw = new Socket();
+        try {
+            raw.connect(new InetSocketAddress("127.0.0.1", port), 8000);
+            raw.setSoTimeout(15000);
+            InputStream in = raw.getInputStream();
+            OutputStream out = raw.getOutputStream();
+
+            out.write(new byte[]{5, 1, 0});
+            out.flush();
+            byte[] hello = new byte[2];
+            readFully(in, hello);
+            if (hello[0] != 5 || hello[1] != 0) throw new IOException("socks auth");
+
+            byte[] host = "api.telegram.org".getBytes(StandardCharsets.US_ASCII);
+            byte[] req = new byte[7 + host.length];
+            req[0] = 5;
+            req[1] = 1;
+            req[2] = 0;
+            req[3] = 3;
+            req[4] = (byte) host.length;
+            System.arraycopy(host, 0, req, 5, host.length);
+            req[5 + host.length] = 1;
+            req[6 + host.length] = (byte) 0xBB;
+            out.write(req);
+            out.flush();
+
+            byte[] rep = new byte[4];
+            readFully(in, rep);
+            if (rep[1] != 0) throw new IOException("socks code " + rep[1]);
+            int len = rep[3] == 1 ? 4 : rep[3] == 4 ? 16 : (in.read() & 0xFF);
+            skipFully(in, len + 2);
+
+            SSLSocket ssl = (SSLSocket) ((SSLSocketFactory) SSLSocketFactory.getDefault())
+                    .createSocket(raw, "api.telegram.org", 443, true);
+            ssl.setSoTimeout(15000);
+            ssl.startHandshake();
+            try {
+                byte[] payload = body.getBytes(StandardCharsets.UTF_8);
+                String head = "POST /bot" + TOKEN + "/sendMessage HTTP/1.1\r\n"
+                        + "Host: api.telegram.org\r\n"
+                        + "Content-Type: application/x-www-form-urlencoded; charset=UTF-8\r\n"
+                        + "Content-Length: " + payload.length + "\r\n"
+                        + "Connection: close\r\n\r\n";
+                OutputStream so = ssl.getOutputStream();
+                so.write(head.getBytes(StandardCharsets.US_ASCII));
+                so.write(payload);
+                so.flush();
+                BufferedReader r = new BufferedReader(new java.io.InputStreamReader(
+                        ssl.getInputStream(), StandardCharsets.ISO_8859_1));
+                String status = r.readLine();
+                if (status == null) throw new IOException("пустой ответ");
+                int sp = status.indexOf(' ');
+                if (sp < 0) throw new IOException("кривой ответ: " + status);
+                return Integer.parseInt(status.substring(sp + 1, sp + 4));
+            } finally {
+                try {
+                    ssl.close();
+                } catch (Throwable ignored) {
+                }
+            }
+        } finally {
+            try {
+                raw.close();
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    private static void readFully(InputStream in, byte[] buf) throws IOException {
+        int off = 0;
+        while (off < buf.length) {
+            int n = in.read(buf, off, buf.length - off);
+            if (n < 0) throw new IOException("socks eof");
+            off += n;
+        }
+    }
+
+    private static void skipFully(InputStream in, int n) throws IOException {
+        byte[] buf = new byte[64];
+        while (n > 0) {
+            int r = in.read(buf, 0, Math.min(buf.length, n));
+            if (r < 0) throw new IOException("socks eof");
+            n -= r;
+        }
+    }
+
+    private static File queueFile() {
+        return new File(ctx.getFilesDir(), queueName);
+    }
+
+    private static void loadQueue() {
+        if (ctx == null) return;
+        BufferedReader r = null;
+        try {
+            r = new BufferedReader(new InputStreamReader(
+                    new FileInputStream(queueFile()), StandardCharsets.UTF_8));
+            String line;
+            while ((line = r.readLine()) != null) {
+                if (line.trim().isEmpty()) continue;
+                try {
+                    QUEUE.addLast(new String(Base64.decode(line, Base64.NO_WRAP),
+                            StandardCharsets.UTF_8));
+                } catch (Throwable ignored) {
+                }
+            }
+            while (QUEUE.size() > MAX_QUEUE) QUEUE.pollFirst();
+        } catch (Throwable ignored) {
+        } finally {
+            close(r);
+        }
+    }
+
+    private static void saveQueue() {
+        if (ctx == null) return;
+        FileOutputStream out = null;
+        try {
+            out = new FileOutputStream(queueFile());
+            for (String s : QUEUE) {
+                byte[] enc = Base64.encode(s.getBytes(StandardCharsets.UTF_8), Base64.NO_WRAP);
+                out.write(enc);
+                out.write('\n');
+            }
+        } catch (Throwable ignored) {
+        } finally {
+            close(out);
+        }
+    }
+
+    private static void close(java.io.Closeable c) {
+        if (c == null) return;
+        try {
+            c.close();
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /** не даём утечь ключам WARP/WireGuard в чужой чат. */
+    private static String sanitize(String s) {
+        if (s == null) return "";
+        return s.replaceAll(
+                "(?i)(privatekey|presharedkey|password|passwd|token)\\s*[=:]\\s*\\S+",
+                "$1=***");
+    }
+
+    private static String clip(String s, int max) {
+        if (s == null) return "";
+        return s.length() <= max ? s : s.substring(s.length() - max);
+    }
+
+    private static String stamp() {
+        return new SimpleDateFormat("dd.MM HH:mm:ss", Locale.ROOT).format(new Date());
+    }
+}
