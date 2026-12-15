@@ -205,6 +205,9 @@ public class EngineVpnService extends VpnService {
                 } catch (InterruptedException ignored) {
                 }
             }
+            // прошлый worker мог ещё не отпустить stopExec — ждём нативные
+            // остановки, затем освобождаем ресурсы прошлой сессии
+            awaitNativeStops(8000L);
             // освобождаем ресурсы прошлой сессии, не трогая новую
             stopAll(prevGen, true);
             if (destroyed) return;
@@ -299,8 +302,10 @@ public class EngineVpnService extends VpnService {
             synchronized (nativeLock) {
                 if (cancelled(gen)) throw new IllegalStateException("остановлено");
                 engineGen = gen;
-                engineStarted = true;
                 res = Gfvpnclient.start(cfg);
+                // флаг только после успешного start: если start бросит, stop()
+                // по неинициализированному движку не должен вызываться
+                engineStarted = true;
             }
             if (cancelled(gen)) {
                 releaseNatives(gen);
@@ -500,7 +505,9 @@ public class EngineVpnService extends VpnService {
             if (pm != null) {
                 wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "CPLite:EngineTunnel");
                 wakeLock.setReferenceCounted(false);
-                wakeLock.acquire(10 * 60 * 1000);
+                // без таймаута: таймер на 10 минут истлевал, поле оставалось
+                // ненулевым и WakeLock больше не брался — Doze убивал туннель
+                wakeLock.acquire();
                 AppLog.i(TAG, "wakelock acquired");
             }
         } catch (Throwable t) {
@@ -514,6 +521,18 @@ public class EngineVpnService extends VpnService {
             wakeLock.release();
         } catch (Throwable ignored) { }
         wakeLock = null;
+    }
+
+    /** Дождаться завершения фоновых releaseNatives перед новым стартом. */
+    private static void awaitNativeStops(long maxMs) {
+        final java.util.concurrent.CountDownLatch latch = new java.util.concurrent.CountDownLatch(1);
+        try {
+            stopExec.execute(latch::countDown);
+            latch.await(maxMs, java.util.concurrent.TimeUnit.MILLISECONDS);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        } catch (Throwable ignored) {
+        }
     }
 
     private void markStopFlags() {

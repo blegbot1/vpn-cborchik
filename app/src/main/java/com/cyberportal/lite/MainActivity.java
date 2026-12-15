@@ -62,6 +62,8 @@ import java.util.regex.Pattern;
 public class MainActivity extends Activity {
 
     public static final String ACTION_STATE = "com.cyberportal.lite.STATE";
+    /** signature-permission: только этот пакет может слать наши broadcast'ы. */
+    public static final String INTERNAL_PERM = "com.cyberportal.lite.permission.INTERNAL";
     public static final String EXTRA_MSG = "msg";
     /** кто прислал состояние: сервисы живут в разных процессах, и без метки
      *  «отключено» от старого туннеля гасило бы статус нового */
@@ -439,8 +441,10 @@ public class MainActivity extends Activity {
                     engineBeat = 0;
                     Telemetry.setProxyPort(-1);
                 }
-                // Kill Switch: неожиданный обрыв (не ручной стоп) → тревожный режим
-                if (!wantOn && !connecting && killSwitch != null) {
+                // Kill Switch: неожиданный обрыв (не ручной стоп) → тревожный режим.
+                // wantOn=true значит пользователь хочет держать туннель; при ручном
+                // stopAll() он уже false и тревога не поднимается.
+                if (wantOn && !connecting && killSwitch != null) {
                     killSwitch.activate();
                 }
             }
@@ -652,10 +656,14 @@ public class MainActivity extends Activity {
 
         IntentFilter filter = new IntentFilter(ACTION_STATE);
         filter.addAction(ACTION_STATS);
+        // на 33+ обязателен флаг exported/not-exported; на старых API кастомные
+        // broadcast'ы защищаем signature-permission, иначе любое приложение
+        // может подделать «статус»/«статистику» нашему UI
         if (Build.VERSION.SDK_INT >= 33) {
-            registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED);
+            registerReceiver(receiver, filter, INTERNAL_PERM, null,
+                    Context.RECEIVER_NOT_EXPORTED);
         } else {
-            registerReceiver(receiver, filter);
+            registerReceiver(receiver, filter, INTERNAL_PERM, null);
         }
         killSwitch = new KillSwitchManager(this);
         displayDensity = getResources().getDisplayMetrics().density;

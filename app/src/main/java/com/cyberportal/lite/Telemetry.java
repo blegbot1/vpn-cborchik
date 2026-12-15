@@ -219,7 +219,7 @@ public final class Telemetry {
 
     private static void send(String text) {
         if (!enabled || ctx == null || text == null || text.trim().isEmpty()) return;
-        String clean = sanitize(clip(text, 3600));
+        String clean = clip(sanitize(text), 3600);
         synchronized (LOCK) {
             while (QUEUE.size() >= MAX_QUEUE) QUEUE.pollFirst();
             QUEUE.addLast(clean);
@@ -269,7 +269,10 @@ public final class Telemetry {
     private static void post(String text) throws Exception {
         String token = Secrets.token();
         String chat = Secrets.chat();
-        if (token == null || token.isEmpty() || chat == null || chat.isEmpty()) return;
+        // не «return»: иначе loop() сочтёт сообщение доставленным и удалит его
+        if (token == null || token.isEmpty() || chat == null || chat.isEmpty()) {
+            throw new IOException("telegram не настроен");
+        }
         String body = "chat_id=" + URLEncoder.encode(chat, "UTF-8")
                 + "&disable_web_page_preview=true"
                 + "&text=" + URLEncoder.encode(text, "UTF-8");
@@ -284,10 +287,20 @@ public final class Telemetry {
         } else {
             code = postDirect(token, body);
         }
-        if (!posted) {
-            posted = true;
-            AppLog.i("CPLite/Tg", "логи уходят разработчику, код " + code);
+        // 200 — доставлено; 4xx (кроме 429) — Telegram отверг само сообщение,
+        // повтор не поможет, пропускаем; 429/5xx/обрыв — ретраим из очереди.
+        if (code == 200) {
+            if (!posted) {
+                posted = true;
+                AppLog.i("CPLite/Tg", "логи уходят разработчику, код " + code);
+            }
+            return;
         }
+        if (code >= 400 && code < 500 && code != 429) {
+            AppLog.w("CPLite/Tg", "telegram отклонил сообщение (код " + code + ") — пропускаю");
+            return;
+        }
+        throw new IOException("telegram http " + code);
     }
 
     private static int postDirect(String token, String body) throws Exception {
@@ -431,17 +444,29 @@ public final class Telemetry {
 
     private static void saveQueue() {
         if (ctx == null) return;
+        File dst = queueFile();
+        File tmp = new File(dst.getParentFile(), dst.getName() + ".tmp");
         FileOutputStream out = null;
         try {
-            out = new FileOutputStream(queueFile());
+            // атомарно: пишем во временный файл и подменяем, иначе обрыв записи
+            // оставляет обрезанный файл и вся очередь логов теряется
+            out = new FileOutputStream(tmp);
             for (String s : QUEUE) {
                 byte[] enc = Base64.encode(s.getBytes(StandardCharsets.UTF_8), Base64.NO_WRAP);
                 out.write(enc);
                 out.write('\n');
             }
+            out.getFD().sync();
+            out.close();
+            out = null;
+            if (!tmp.renameTo(dst)) {
+                if (dst.exists() && !dst.delete()) throw new IOException("не удалил старую очередь");
+                if (!tmp.renameTo(dst)) throw new IOException("не переименовал очередь");
+            }
         } catch (Throwable ignored) {
         } finally {
             close(out);
+            if (tmp.exists()) tmp.delete();
         }
     }
 
@@ -453,12 +478,19 @@ public final class Telemetry {
         }
     }
 
-    /** не даём утечь ключам WARP/WireGuard в чужой чат. */
+    /** не даём утечь ключам WARP/WireGuard, токенам и паролям в чужой чат. */
     private static String sanitize(String s) {
         if (s == null) return "";
-        return s.replaceAll(
-                "(?i)(privatekey|presharedkey|password|passwd|token)\\s*[=:]\\s*\\S+",
+        String out = s.replaceAll(
+                "(?i)\\b(private[\\s_-]*key|preshared[\\s_-]*key|pre[\\s_-]*shared[\\s_-]*key"
+                        + "|public[\\s_-]*key|password|passwd|pwd|token|secret|api[\\s_-]*key"
+                        + "|auth(?:orization)?|cookie|reserved)\\b\\s*[=:]\\s*\\S+",
                 "$1=***");
+        out = out.replaceAll("(?i)\\b(Bearer|bot)\\s+[A-Za-z0-9._~+/=-]{8,}", "$1 ***");
+        out = out.replaceAll("bot\\d+:[A-Za-z0-9_-]{15,}", "bot***");
+        // ключи WireGuard — base64 из 43–44 символов
+        out = out.replaceAll("(?<![A-Za-z0-9+/])[A-Za-z0-9+/]{43,}={0,2}(?![A-Za-z0-9+/=])", "***");
+        return out;
     }
 
     private static String clip(String s, int max) {

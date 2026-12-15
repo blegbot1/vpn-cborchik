@@ -37,6 +37,8 @@ public final class UpdateManager {
     private static final long AUTO_EVERY_MS = 6L * 60L * 60L * 1000L;
     /** меньше этого — точно не apk, а страница ошибки. */
     private static final long MIN_APK = 64L * 1024L;
+    /** больше этого apk качать не будем: защита от подмены ссылки/диска. */
+    private static final long MAX_APK = 200L * 1024L * 1024L;
 
     private static final int VERIFY_OK = 0;
     private static final int VERIFY_PACKAGE = 1;
@@ -78,6 +80,7 @@ public final class UpdateManager {
                 r = doCheck(app, manual);
             } catch (Throwable t) {
                 AppLog.e(TAG, "проверка обновления", t);
+                if (!manual) markChecked(app, System.currentTimeMillis());
                 r = new Result();
                 r.status = "обновления: ошибка — " + shortErr(t);
             }
@@ -210,6 +213,7 @@ public final class UpdateManager {
         }
         if (url == null || url.isEmpty()) {
             r.status = "обновления: в " + tag + " нет apk";
+            markChecked(ctx, now);
             return r;
         }
         if (!newer(tag, BuildConfig.VERSION_NAME)) {
@@ -225,14 +229,26 @@ public final class UpdateManager {
         // уже скачан этот же релиз (например, юзер не дал установку с первого
         // раза) — не тянем 80 МБ заново
         if (dst.exists() && dst.length() >= MIN_APK && tag.equals(sp.getString(KEY_CACHED, ""))) {
-            r.ready = true;
-            r.status = "обновления: " + tag + " скачано";
-            markChecked(ctx, now);
-            return r;
+            // кэш в приватной папке, но всё равно перепроверяем пакет и подпись:
+            // ready=true не должен выдаваться по одному факту наличия файла
+            if (verifyApk(ctx, dst) == VERIFY_OK) {
+                r.ready = true;
+                r.status = "обновления: " + tag + " скачано";
+                markChecked(ctx, now);
+                return r;
+            }
+            dst.delete();
+            sp.edit().remove(KEY_CACHED).apply();
         }
         // авто-проверка не качает apk по мобильной сети: только сообщаем
         if (!manual && isMetered(ctx)) {
             r.status = "обновления: доступно " + tag + " (скачаю по wi-fi)";
+            markChecked(ctx, now);
+            return r;
+        }
+        if (size > MAX_APK) {
+            r.status = "обновления: " + tag + " — apk слишком большой";
+            markChecked(ctx, now);
             return r;
         }
         r.status = "обновления: качаю " + tag
@@ -388,6 +404,28 @@ public final class UpdateManager {
     }
 
     private static void download(String url, File dst) throws Exception {
+        Exception last = null;
+        for (int attempt = 1; attempt <= 3; attempt++) {
+            try {
+                downloadOnce(url, dst);
+                return;
+            } catch (Exception e) {
+                last = e;
+                AppLog.w(TAG, "скачивание apk, попытка " + attempt + "/3: " + e);
+                if (attempt < 3) {
+                    try {
+                        Thread.sleep(1500L * attempt);
+                    } catch (InterruptedException ie) {
+                        Thread.currentThread().interrupt();
+                        break;
+                    }
+                }
+            }
+        }
+        throw last != null ? last : new IOException("скачивание apk не удалось");
+    }
+
+    private static void downloadOnce(String url, File dst) throws Exception {
         HttpURLConnection c = open(url);
         File tmp = new File(dst.getParentFile(), dst.getName() + ".part");
         try {
@@ -395,11 +433,25 @@ public final class UpdateManager {
             if (code != 200) {
                 throw new IOException("скачивание " + code);
             }
+            long want = c.getContentLengthLong();
+            if (want > MAX_APK) throw new IOException("apk слишком большой: " + want);
+            long got = 0;
             try (InputStream in = c.getInputStream();
                  FileOutputStream out = new FileOutputStream(tmp)) {
                 byte[] buf = new byte[64 * 1024];
                 int n;
-                while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+                while ((n = in.read(buf)) > 0) {
+                    got += n;
+                    if (got > MAX_APK) throw new IOException("apk больше допустимого размера");
+                    if (want > 0 && got > want) throw new IOException("размер apk больше заявленного");
+                    out.write(buf, 0, n);
+                }
+            }
+            if (want > 0 && got != want) {
+                throw new IOException("apk скачан не полностью: " + got + " из " + want);
+            }
+            if (got < MIN_APK) {
+                throw new IOException("файл не похож на apk: " + got + " байт");
             }
             if (dst.exists() && !dst.delete()) throw new IOException("не удалил старый apk");
             if (!tmp.renameTo(dst)) throw new IOException("не переименовал apk");
@@ -410,13 +462,37 @@ public final class UpdateManager {
     }
 
     private static HttpURLConnection open(String url) throws Exception {
-        HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
-        c.setConnectTimeout(15000);
-        c.setReadTimeout(30000);
-        c.setInstanceFollowRedirects(true);
-        c.setRequestProperty("User-Agent", "vpn-cborchik");
-        c.setRequestProperty("Accept", "application/vnd.github+json");
-        return c;
+        // редиректы разворачиваем вручную: только https и только хосты GitHub,
+        // иначе подменённый ответ/ссылка могут увести загрузку apk на чужой сервер
+        String cur = url;
+        for (int hop = 0; hop <= 5; hop++) {
+            URL u = new URL(cur);
+            if (!"https".equalsIgnoreCase(u.getProtocol())) {
+                throw new IOException("только https: " + cur);
+            }
+            String host = u.getHost() == null ? "" : u.getHost().toLowerCase(java.util.Locale.ROOT);
+            boolean allowed = host.equals("api.github.com")
+                    || host.equals("github.com")
+                    || host.endsWith(".github.com")
+                    || host.endsWith(".githubusercontent.com");
+            if (!allowed) throw new IOException("недопустимый хост: " + host);
+            HttpURLConnection c = (HttpURLConnection) u.openConnection();
+            c.setConnectTimeout(15000);
+            c.setReadTimeout(30000);
+            c.setInstanceFollowRedirects(false);
+            c.setRequestProperty("User-Agent", "vpn-cborchik");
+            c.setRequestProperty("Accept", "application/vnd.github+json");
+            int code = c.getResponseCode();
+            if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308) {
+                String loc = c.getHeaderField("Location");
+                c.disconnect();
+                if (loc == null || loc.isEmpty()) throw new IOException("редирект без Location");
+                cur = new URL(u, loc).toString();
+                continue;
+            }
+            return c;
+        }
+        throw new IOException("слишком много редиректов");
     }
 
     private static String readAll(InputStream in) throws IOException {

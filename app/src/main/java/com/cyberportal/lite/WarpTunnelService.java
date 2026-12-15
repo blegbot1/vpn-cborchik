@@ -67,8 +67,11 @@ public class WarpTunnelService extends VpnService {
      *  Пока идёт перебор, tun уже поднят на 0.0.0.0/0 и трафик чёрной дырой
      *  уходит в мёртвый туннель — поэтому держим окно коротким, чтобы
      *  «неудачное подключение» не отбирало интернет надолго. */
-    private static final long CONNECT_BUDGET_MS = 40000L;
+    private static final long CONNECT_BUDGET_MS = 45000L;
 
+    /** сериализует старт/стоп/перезапуск сессий: сеть, watchdog и UI не должны
+     *  поднимать два worker'а одновременно. */
+    private final Object stateLock = new Object();
     private Thread worker;
     private volatile int handle = -1;
     /** сериализует все нативные вызовы awg (turnOn/getConfig/turnOff) — иначе use-after-free. */
@@ -175,31 +178,36 @@ public class WarpTunnelService extends VpnService {
         // startForeground вызываем ДО любого нативного stop: иначе система
         // успевает убить сервис за невызов startForeground (ANR/краш).
         startForeground(NOTIF_ID, notification("подключение..."));
-        if (running) {
-            stopTunnel();
-        }
-        monitorStop = false;
-        watchdogRestarts = 0;
-        final long gen = ++runGen;
-        myGen = gen;
-
-        if (raw == null || raw.trim().isEmpty()) {
+        String res = raw;
+        if (res == null || res.trim().isEmpty()) {
             // нет конфига — берём встроенный WARP-пример
-            raw = loadDefault();
-            if (raw == null || raw.trim().isEmpty()) {
+            res = loadDefault();
+        }
+        final String payload = res;
+        synchronized (stateLock) {
+            if (running) {
+                // перезапуск самим сервисом не должен выглядеть для UI как
+                // «неожиданный обрыв» (иначе Kill Switch поднимает ложную тревогу)
+                stopTunnel(true);
+            }
+            monitorStop = false;
+            watchdogRestarts = 0;
+            final long gen = ++runGen;
+            myGen = gen;
+
+            if (payload == null || payload.trim().isEmpty()) {
                 broadcast("статус: пустой конфиг");
                 sp.edit().putBoolean(KEY_WANT, false).apply();
                 stopForeground(STOP_FOREGROUND_REMOVE);
                 stopSelf(startId);
                 return START_NOT_STICKY;
             }
-        }
 
-        // запоминаем живой конфиг: при пересоздании процесса поднимем его же
-        final String payload = raw;
-        sp.edit().putString(KEY_RAW, payload).putBoolean(KEY_WANT, true).apply();
-        worker = new Thread(() -> runTunnel(payload, gen), "awg-tunnel");
-        worker.start();
+            // запоминаем живой конфиг: при пересоздании процесса поднимем его же
+            sp.edit().putString(KEY_RAW, payload).putBoolean(KEY_WANT, true).apply();
+            worker = new Thread(() -> runTunnel(payload, gen), "awg-tunnel");
+            worker.start();
+        }
         return START_STICKY;
     }
 
@@ -255,20 +263,26 @@ public class WarpTunnelService extends VpnService {
         AppLog.i(TAG, "смена сети — переподключаюсь");
         new Thread(() -> {
             try { Thread.sleep(2500); } catch (InterruptedException ignored) { }
-            if (running && gen == runGen) restartTunnel(raw);
+            restartTunnel(raw, gen);
         }, "awg-net").start();
     }
 
-    /** Внутренний перезапуск на том же конфиге (без участия UI). */
-    private boolean restartTunnel(String raw) {
-        if (raw == null || raw.trim().isEmpty()) return false;
-        stopTunnel();
-        monitorStop = false;
-        final long gen = ++runGen;
-        myGen = gen;
-        worker = new Thread(() -> runTunnel(raw, gen), "awg-tunnel");
-        worker.start();
-        return true;
+    /** Внутренний перезапуск на том же конфиге (без участия UI).
+     *  expectGen — поколение, чей watchdog/сеть просит рестарт: если сессия уже
+     *  сменилась (стоп, новый конфиг), чужой рестарт игнорируется. */
+    private boolean restartTunnel(String raw, long expectGen) {
+        synchronized (stateLock) {
+            if (expectGen != runGen) return true; // сессия сменилась — не мешаем новой
+            if (!running) return false;
+            if (raw == null || raw.trim().isEmpty()) return false;
+            stopTunnel(true);
+            monitorStop = false;
+            final long gen = ++runGen;
+            myGen = gen;
+            worker = new Thread(() -> runTunnel(raw, gen), "awg-tunnel");
+            worker.start();
+            return true;
+        }
     }
 
     private void runTunnel(String raw, long gen) {
@@ -287,8 +301,14 @@ public class WarpTunnelService extends VpnService {
                     candidateEndpoints(base, raw.hashCode(), maskOpts.rotateHost);
             long deadline = System.currentTimeMillis() + CONNECT_BUDGET_MS;
             int good = -1;
+            WarpRelay goodRelay = null;
+            String goodHost = "";
+            String goodPort = "";
             String lastErr = "нет ответа от сервера (handshake)";
             AppLog.i(TAG, "dpi masking " + (maskingEnabled() ? "on" : "off"));
+            // прошлая сессия могла оставить awgTurnOff в stopExec: новый turnOn
+            // не должен обгонять его и работать с тем же общим libam-go
+            awaitNativeStops(8000L);
 
             for (String[] attempt : attempts) {
                 String host = attempt[0];
@@ -343,7 +363,9 @@ public class WarpTunnelService extends VpnService {
                     try { b.addRoute(cidr[0], Integer.parseInt(cidr[1])); }
                     catch (Throwable ignored) { }
                 }
-                excludeWarpEndpoints(b, WARP_HOSTS);
+                // anycast-IP не исключаем из туннеля: наш пакет и так выведен из VPN
+                // через addDisallowedApplication, а excludeRoute открывал бы прямой
+                // обход туннеля любому приложению (утечка/ослабление kill switch)
                 for (String dns : cfg.dns) {
                     String ip = dns.contains("/") ? dns.substring(0, dns.indexOf('/')) : dns;
                     try { b.addDnsServer(ip); } catch (Throwable ignored) { }
@@ -384,15 +406,13 @@ public class WarpTunnelService extends VpnService {
                 AppLog.i(TAG, "endpoint " + host + ":" + port + " handle " + h
                         + (r != null ? " via relay " + r.port() : ""));
 
-                long waitMs = Math.min(4500L, Math.max(900L, deadline - System.currentTimeMillis()));
+                long waitMs = Math.min(2200L, Math.max(900L, deadline - System.currentTimeMillis()));
                 boolean ok = waitHandshake(h, waitMs, gen);
                 if (ok && gen == runGen && !monitorStop) {
                     good = h;
-                    relay = r;
-                    lastGoodPort = port;
-                    lastGoodHost = host;
-                    lastGoodSig = raw.hashCode();
-                    displayEndpoint = host + ":" + port;
+                    goodRelay = r;
+                    goodHost = host;
+                    goodPort = port;
                     AppLog.i(TAG, "handshake ok on " + host + ":" + port);
                     break;
                 }
@@ -405,7 +425,7 @@ public class WarpTunnelService extends VpnService {
                 // антибан: пауза перед следующим портом со случайным разбросом —
                 // ровный ритм перебора портов сам по себе выдаёт VPN-клиент
                 if (gen == runGen && !monitorStop) {
-                    try { Thread.sleep(300 + (int) (Math.random() * 700)); }
+                    try { Thread.sleep(250L + (int) (Math.random() * 550)); }
                     catch (InterruptedException ignored) { }
                 }
                 if (gen != runGen || monitorStop) throw new IllegalStateException("остановлено");
@@ -418,45 +438,48 @@ public class WarpTunnelService extends VpnService {
             }
 
             if (good < 0) throw new IllegalStateException(lastErr);
-            if (gen != runGen || monitorStop) {
+            // публикуем ресурсы только если сессия ещё наша и не остановлена:
+            // иначе stopTunnel не увидит handle/relay и они утекут
+            final int useHandle;
+            boolean published = false;
+            synchronized (stateLock) {
+                if (gen == runGen && !monitorStop) {
+                    handle = good;
+                    relay = goodRelay;
+                    lastGoodPort = goodPort;
+                    lastGoodHost = goodHost;
+                    lastGoodSig = raw.hashCode();
+                    displayEndpoint = goodHost + ":" + goodPort;
+                    running = true;
+                    useHandle = good;
+                    published = true;
+                } else {
+                    useHandle = -1;
+                }
+            }
+            if (!published) {
                 synchronized (nativeLock) {
                     try { GoBackend.awgTurnOff(good); } catch (Throwable ignored) { }
                 }
-                WarpRelay rr = relay;
-                relay = null;
-                displayEndpoint = "";
-                if (rr != null) rr.close();
+                if (goodRelay != null) goodRelay.close();
                 return;
             }
-
-            handle = good;
-            if (gen != runGen || monitorStop) {
-                // между проверкой и публикацией успели нажать «стоп»/переподключиться
-                synchronized (nativeLock) {
-                    try { GoBackend.awgTurnOff(good); } catch (Throwable ignored) { }
-                }
-                WarpRelay rr = relay;
-                relay = null;
-                displayEndpoint = "";
-                if (rr != null) rr.close();
-                return;
-            }
-            running = true;
             acquireWakeLock();
             updateNotification("подключено");
             broadcast("статус: подключено (warp/amneziawg)");
-            startMonitor(good, gen);
+            startMonitor(useHandle, gen);
         } catch (Throwable t) {
             // штатная отмена (стоп/перезапуск) не должна выглядеть как ошибка:
             // в логе это давало десятки "start failed: остановлено" со стектрейсом
-            if (gen != runGen || monitorStop || "остановлено".equals(t.getMessage())) {
-                return;
+            if ("остановлено".equals(t.getMessage())) return;
+            synchronized (stateLock) {
+                if (gen != runGen || monitorStop) return;
+                AppLog.e(TAG, "start failed", t);
+                broadcast("ошибка: " + t);
+                stopTunnel();
+                try { stopForeground(STOP_FOREGROUND_REMOVE); } catch (Throwable ignored) { }
+                stopSelf();
             }
-            AppLog.e(TAG, "start failed", t);
-            broadcast("ошибка: " + t);
-            stopTunnel();
-            try { stopForeground(STOP_FOREGROUND_REMOVE); } catch (Throwable ignored) { }
-            stopSelf();
         }
     }
 
@@ -511,17 +534,12 @@ public class WarpTunnelService extends VpnService {
         }
 
         // запоминаем рабочий endpoint только для того же конфига: иначе после
-        // переключения на другой WARP первые попытки уходят в прошлый сервер
+        // переключения на другой WARP первые попытки уходят в прошлый сервер.
+        // Сначала пробуем все anycast-хосты на самых живучих портах (443/500),
+        // и только потом остальные порты: за бюджет 45с нужно успеть проверить
+        // больше одного IP, а не сжечь всё время на 7 портов одного хоста.
         boolean sameCfg = sig != 0 && sig == lastGoodSig;
-        java.util.LinkedHashSet<String> ports = new java.util.LinkedHashSet<>();
-        if (sameCfg && lastGoodPort != null && !lastGoodPort.isEmpty()) ports.add(lastGoodPort);
-        ports.add("443");                       // UDP/443 — маскируется под QUIC
-        if (!cur.isEmpty()) ports.add(cur);
-        ports.add("500");
-        ports.add("4500");
-        ports.add("1701");
-        ports.add("53");                        // UDP/53 — почти никогда не режут
-        ports.add("2408");
+        java.util.LinkedHashSet<String> seen = new java.util.LinkedHashSet<>();
 
         java.util.List<String> hosts = new java.util.ArrayList<>();
         if (sameCfg && lastGoodHost != null && !lastGoodHost.isEmpty()) hosts.add(lastGoodHost);
@@ -530,15 +548,26 @@ public class WarpTunnelService extends VpnService {
         if (isIpLiteral(host) && !hosts.contains(host)) hosts.add(host);
         for (String h : WARP_HOSTS) if (!hosts.contains(h)) hosts.add(h);
 
-        // первый хост — все порты; остальные — только самые живучие
-        for (String p : ports) out.add(new String[]{hosts.get(0), p});
+        java.util.List<String[]> ordered = new java.util.ArrayList<>();
+        java.util.function.BiConsumer<String, String> add = (h, p) -> {
+            if (h == null || h.isEmpty() || p == null || p.isEmpty()) return;
+            if (ordered.size() >= 26) return;
+            if (seen.add(h + ":" + p)) ordered.add(new String[]{h, p});
+        };
+        String primary = hosts.get(0);
+        add.accept(primary, "443");
+        if (sameCfg && lastGoodPort != null && !lastGoodPort.isEmpty()) add.accept(primary, lastGoodPort);
+        if (!cur.isEmpty()) add.accept(primary, cur);
+        add.accept(primary, "500");
         for (int i = 1; i < hosts.size(); i++) {
-            for (String p : new String[]{"443", "500", "4500"}) {
-                out.add(new String[]{hosts.get(i), p});
-            }
-            if (out.size() >= 18) break;
+            add.accept(hosts.get(i), "443");
+            add.accept(hosts.get(i), "500");
         }
-        return out;
+        for (String p : new String[]{"4500", "1701", "53", "2408"}) add.accept(primary, p);
+        for (int i = 1; i < hosts.size() && ordered.size() < 26; i++) {
+            for (String p : new String[]{"4500", "53", "1701", "2408"}) add.accept(hosts.get(i), p);
+        }
+        return ordered;
     }
 
     private static boolean isIpLiteral(String s) {
@@ -681,7 +710,9 @@ public class WarpTunnelService extends VpnService {
             long hsRx = -1;
             long hsTx = -1;
             int tick = 0;
-            int pingFails = 0;
+            long chkRx = -1;
+            long chkTx = -1;
+            int deadChecks = 0;
             while (!monitorStop && running && handle == h && gen == runGen) {
                 try { Thread.sleep(1000); } catch (InterruptedException e) { return; }
                 if (monitorStop || !running || handle != h || gen != runGen) return;
@@ -716,10 +747,13 @@ public class WarpTunnelService extends VpnService {
                     broadcast("статус: переподключение...");
                     String raw = getSharedPreferences(PREFS, MODE_PRIVATE)
                             .getString(KEY_RAW, null);
-                    if (!restartTunnel(raw)) {
-                        stopTunnel();
-                        try { stopForeground(STOP_FOREGROUND_REMOVE); } catch (Throwable ignored) { }
-                        stopSelf();
+                    if (!restartTunnel(raw, gen)) {
+                        synchronized (stateLock) {
+                            if (gen != runGen) return;
+                            stopTunnel();
+                            try { stopForeground(STOP_FOREGROUND_REMOVE); } catch (Throwable ignored) { }
+                            stopSelf();
+                        }
                     }
                     return;
                 }
@@ -737,34 +771,38 @@ public class WarpTunnelService extends VpnService {
                 prevAt = now;
 
                 if (tick++ % 5 == 0) {
+                    // пинг для UI: он идёт напрямую (приложение исключено из VPN)
                     lastPing = Stats.pingTcp("1.1.1.1", 443, 2500);
-                    if (lastPing < 0) {
-                        pingFails++;
-                        AppLog.w(TAG, "watchdog: туннель не отвечает "
-                                + pingFails + "/3");
-                    } else {
-                        pingFails = 0;
+                    // чёрная дыра: handshake «жив», tx растёт (приложения шлют в tun),
+                    // но rx не растёт — ответов из туннеля нет уже 3 проверки (15 с).
+                    // Раньше watchdog смотрел на прямой пинг и «тишину за 1 секунду»,
+                    // поэтому мёртвый туннель с растущим tx никогда не ловился.
+                    if (chkRx >= 0) {
+                        if (u.tx > chkTx && u.rx <= chkRx) deadChecks++;
+                        else deadChecks = 0;
                     }
-                    // чёрная дыра: handshake жив, но байты не идут и DNS/пинг
-                    // через туннель не проходит. Держать такой tun = «интернет
-                    // умер, выключи VPN». Перезапускаем один раз, а если и это
-                    // не вышло — гасим VPN, чтобы приложения пошли напрямую.
-                    boolean silent = prevRx >= 0 && u.rx == prevRx && u.tx == prevTx;
-                    if (pingFails >= 3 && silent) {
-                        AppLog.w(TAG, "watchdog: туннель мёртв — перезапуск");
+                    chkRx = u.rx;
+                    chkTx = u.tx;
+                    if (deadChecks >= 3) {
+                        deadChecks = 0;
+                        AppLog.w(TAG, "watchdog: туннель мёртв (tx идёт, rx не растёт) — перезапуск");
                         broadcast("статус: туннель не отвечает, переподключаюсь...");
                         String rawCfg = getSharedPreferences(PREFS, MODE_PRIVATE)
                                 .getString(KEY_RAW, null);
+                        if (gen != runGen) return;
                         boolean giveUp = watchdogRestarts >= 1;
                         if (!giveUp) watchdogRestarts++;
-                        if (giveUp || !restartTunnel(rawCfg)) {
-                            AppLog.w(TAG, "watchdog: перезапуск не удался, выключаю VPN");
-                            broadcast("статус: туннель мёртв — VPN выключен, интернет напрямую");
-                            getSharedPreferences(PREFS, MODE_PRIVATE).edit()
-                                    .putBoolean(KEY_WANT, false).apply();
-                            stopTunnel();
-                            try { stopForeground(STOP_FOREGROUND_REMOVE); } catch (Throwable ignored) { }
-                            stopSelf();
+                        if (giveUp || !restartTunnel(rawCfg, gen)) {
+                            synchronized (stateLock) {
+                                if (gen != runGen) return;
+                                AppLog.w(TAG, "watchdog: перезапуск не удался, выключаю VPN");
+                                broadcast("статус: туннель мёртв — VPN выключен, интернет напрямую");
+                                getSharedPreferences(PREFS, MODE_PRIVATE).edit()
+                                        .putBoolean(KEY_WANT, false).apply();
+                                stopTunnel();
+                                try { stopForeground(STOP_FOREGROUND_REMOVE); } catch (Throwable ignored) { }
+                                stopSelf();
+                            }
                         }
                         return;
                     }
@@ -810,7 +848,9 @@ public class WarpTunnelService extends VpnService {
             if (pm != null) {
                 wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "CPLite:WarpTunnel");
                 wakeLock.setReferenceCounted(false);
-                wakeLock.acquire(10 * 60 * 1000); // 10 минут максимум, потом自动释放
+                // без таймаута: 10-минутный таймер истекал, поле оставалось
+                // ненулевым и WakeLock больше не брался — Doze убивал туннель
+                wakeLock.acquire();
                 AppLog.i(TAG, "wakelock acquired");
             }
         } catch (Throwable t) {
@@ -827,31 +867,51 @@ public class WarpTunnelService extends VpnService {
     }
 
     private void stopTunnel() {
-        monitorStop = true;
-        releaseWakeLock();
-        // отменяем только свою сессию: если сервис уже пересоздан и живёт новый
-        // запуск, старый onDestroy не имеет права его убивать
-        long mine = myGen;
-        myGen = 0;
-        boolean was = running || mine != 0;
-        if (mine != 0 && mine == runGen) runGen++;
-        running = false;
-        WarpRelay r = relay;
-        relay = null;
-        displayEndpoint = "";
-        if (r != null) r.close();
-        final int h = handle;
-        handle = -1;
-        if (h >= 0) {
-            // awgTurnOff может залипнуть на сети — не держим main thread
-            stopExec.execute(() -> {
-                synchronized (nativeLock) {
-                    try { GoBackend.awgTurnOff(h); } catch (Throwable ignored) { }
-                }
-            });
+        stopTunnel(false);
+    }
+
+    /** silent=true — внутренний перезапуск: UI не должен видеть «отключено». */
+    private void stopTunnel(boolean silent) {
+        synchronized (stateLock) {
+            monitorStop = true;
+            releaseWakeLock();
+            // отменяем только свою сессию: если сервис уже пересоздан и живёт новый
+            // запуск, старый onDestroy не имеет права его убивать
+            long mine = myGen;
+            myGen = 0;
+            boolean was = running || mine != 0;
+            if (mine != 0 && mine == runGen) runGen++;
+            running = false;
+            WarpRelay r = relay;
+            relay = null;
+            displayEndpoint = "";
+            if (r != null) r.close();
+            final int h = handle;
+            handle = -1;
+            if (h >= 0) {
+                // awgTurnOff может залипнуть на сети — не держим main thread
+                stopExec.execute(() -> {
+                    synchronized (nativeLock) {
+                        try { GoBackend.awgTurnOff(h); } catch (Throwable ignored) { }
+                    }
+                });
+            }
+            // сам TUN отдаётся awgTurnOn и закрывается внутри awgTurnOff — отдельно не трогаем
+            if (was && !silent) broadcast("статус: отключено");
         }
-        // сам TUN отдаётся awgTurnOn и закрывается внутри awgTurnOff — отдельно не трогаем
-        if (was) broadcast("статус: отключено");
+    }
+
+    /** Дождаться, пока stopExec выполнит все поставленные в очередь awgTurnOff,
+     *  прежде чем делать новый awgTurnOn (общий libam-go). Вызывать НЕ под nativeLock. */
+    private static void awaitNativeStops(long maxMs) {
+        final java.util.concurrent.CountDownLatch latch = new java.util.concurrent.CountDownLatch(1);
+        try {
+            stopExec.execute(latch::countDown);
+            latch.await(maxMs, java.util.concurrent.TimeUnit.MILLISECONDS);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        } catch (Throwable ignored) {
+        }
     }
 
     @Override
@@ -921,21 +981,6 @@ public class WarpTunnelService extends VpnService {
             }
         }
         return String.join("\n", lines);
-    }
-
-    /**
-     * На Android 13+ исключаем anycast WARP из полного туннеля, чтобы
-     * handshake не проваливался в чёрную дыру 0.0.0.0/0.
-     */
-    private static void excludeWarpEndpoints(VpnService.Builder b, String[] hosts) {
-        if (Build.VERSION.SDK_INT < 33 || hosts == null) return;
-        for (String h : hosts) {
-            try {
-                java.net.InetAddress a = java.net.InetAddress.getByName(h);
-                b.excludeRoute(new android.net.IpPrefix(a, a.getAddress().length == 4 ? 32 : 128));
-            } catch (Throwable ignored) {
-            }
-        }
     }
 
     /** "172.16.0.2/32" -> {"172.16.0.2","32"}; "1.2.3.4" -> {"1.2.3.4","32"} */
