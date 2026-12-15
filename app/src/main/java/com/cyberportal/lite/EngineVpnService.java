@@ -64,8 +64,9 @@ public class EngineVpnService extends VpnService {
     private static volatile boolean running;
     private static volatile String lastStatus = "";
     private static volatile int socksPort = -1;
-    /** WakeLock: держит CPU пробуждённым, пока туннель поднят, иначе Doze убьёт соединение. */
-    private static PowerManager.WakeLock wakeLock;
+    /** WakeLock: держит CPU пробуждённым, пока туннель поднят, иначе Doze убьёт соединение.
+     *  поле экземпляра: onDestroy старого сервиса не должен снимать лок нового. */
+    private PowerManager.WakeLock wakeLock;
 
     private ParcelFileDescriptor tun;
     /** какой сессии принадлежит tun: старый worker не должен закрыть новый туннель */
@@ -159,12 +160,13 @@ public class EngineVpnService extends VpnService {
         // повторный старт: гасим старую сессию, но только в фоновом worker —
         // нативный stop может ждать сетевой start и вешать main thread
         final int prevGen = runGen;
-        if (running || starting || (worker != null && worker.isAlive())) {
-            stopRequested = true;
-            statsStop = true;
-        }
-        final int gen = ++runGen;
+        final int gen;
         synchronized (startLock) {
+            if (running || starting || (worker != null && worker.isAlive())) {
+                stopRequested = true;
+                statsStop = true;
+            }
+            gen = ++runGen;
             starting = true;
         }
 
@@ -344,13 +346,26 @@ public class EngineVpnService extends VpnService {
                 return;
             }
 
-            socksPort = port;
-            running = true;
-            acquireWakeLock();
-            updateNotification("подключено");
-            broadcast("статус: подключено (vpn-cborchik, порт " + port + ")");
-            AppLog.i(TAG, "connected via socks " + port);
-            startStats(port, gen);
+            // публикация под тем же startLock, что и markStopFlags: иначе стоп
+            // между running=true и acquireWakeLock оставлял вечный WakeLock,
+            // повторное уведомление «подключено» и ложный broadcast после стопа
+            boolean published = false;
+            synchronized (startLock) {
+                if (!cancelled(gen) && !destroyed) {
+                    socksPort = port;
+                    running = true;
+                    acquireWakeLock();
+                    updateNotification("подключено");
+                    broadcast("статус: подключено (vpn-cborchik, порт " + port + ")");
+                    AppLog.i(TAG, "connected via socks " + port);
+                    startStats(port, gen);
+                    published = true;
+                }
+            }
+            if (!published) {
+                releaseNatives(gen);
+                return;
+            }
         } catch (Throwable t) {
             if (cancelled(gen)) {
                 // это старая сессия: новый старт уже ждёт её смерти
@@ -536,12 +551,14 @@ public class EngineVpnService extends VpnService {
     }
 
     private void markStopFlags() {
-        stopRequested = true;
-        statsStop = true;
-        running = false;
-        starting = false;
-        socksPort = -1;
-        releaseWakeLock();
+        synchronized (startLock) {
+            stopRequested = true;
+            statsStop = true;
+            running = false;
+            starting = false;
+            socksPort = -1;
+            releaseWakeLock();
+        }
     }
 
     private void stopAll(int gen, boolean silent) {

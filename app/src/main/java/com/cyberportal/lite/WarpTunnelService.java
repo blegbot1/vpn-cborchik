@@ -52,8 +52,9 @@ public class WarpTunnelService extends VpnService {
     private static volatile String lastGoodHost = "";
     /** отпечаток конфига, к которому относятся lastGoodHost/lastGoodPort. */
     private static volatile int lastGoodSig = 0;
-    /** WakeLock: держит CPU пробуждённым, пока туннель поднят, иначе Doze убьёт соединение. */
-    private static PowerManager.WakeLock wakeLock;
+    /** WakeLock: держит CPU пробуждённым, пока туннель поднят, иначе Doze убьёт соединение.
+     *  поле экземпляра: onDestroy старого сервиса не должен снимать лок нового. */
+    private PowerManager.WakeLock wakeLock;
     /**
      * Anycast-IP Cloudflare WARP. Если домен/DNS режут или конкретный IP
      * заблокирован — перебираем напрямую, не полагаясь на резолв.
@@ -439,8 +440,10 @@ public class WarpTunnelService extends VpnService {
 
             if (good < 0) throw new IllegalStateException(lastErr);
             // публикуем ресурсы только если сессия ещё наша и не остановлена:
-            // иначе stopTunnel не увидит handle/relay и они утекут
-            final int useHandle;
+            // иначе stopTunnel не увидит handle/relay и они утекут.
+            // wakelock/уведомление/broadcast/monitor — под тем же stateLock, что и
+            // stopTunnel: иначе стоп между публикацией и acquireWakeLock оставлял
+            // вечный WakeLock и слал «подключено» уже после «отключено».
             boolean published = false;
             synchronized (stateLock) {
                 if (gen == runGen && !monitorStop) {
@@ -451,10 +454,11 @@ public class WarpTunnelService extends VpnService {
                     lastGoodSig = raw.hashCode();
                     displayEndpoint = goodHost + ":" + goodPort;
                     running = true;
-                    useHandle = good;
+                    acquireWakeLock();
+                    updateNotification("подключено");
+                    broadcast("статус: подключено (warp/amneziawg)");
+                    startMonitor(good, gen);
                     published = true;
-                } else {
-                    useHandle = -1;
                 }
             }
             if (!published) {
@@ -464,10 +468,6 @@ public class WarpTunnelService extends VpnService {
                 if (goodRelay != null) goodRelay.close();
                 return;
             }
-            acquireWakeLock();
-            updateNotification("подключено");
-            broadcast("статус: подключено (warp/amneziawg)");
-            startMonitor(useHandle, gen);
         } catch (Throwable t) {
             // штатная отмена (стоп/перезапуск) не должна выглядеть как ошибка:
             // в логе это давало десятки "start failed: остановлено" со стектрейсом
