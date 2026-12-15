@@ -64,8 +64,10 @@ public final class Telemetry {
     public static void init(Context c) {
         if (c == null) return;
         ctx = c.getApplicationContext();
+        String proc = processName(ctx);
+        mainProc = proc.equals(ctx.getPackageName());
         if (!Secrets.available()) {
-            if (!noSecretLogged) {
+            if (mainProc && !noSecretLogged) {
                 noSecretLogged = true;
                 AppLog.i("CPLite/Tg", "секрет не вшит — логи в Telegram выключены");
             }
@@ -73,8 +75,6 @@ public final class Telemetry {
         }
         synchronized (LOCK) {
             if (started) return;
-            String proc = processName(ctx);
-            mainProc = proc.equals(ctx.getPackageName());
             if (!mainProc) {
                 int i = proc.indexOf(':');
                 String suffix = i >= 0 ? proc.substring(i + 1) : "x";
