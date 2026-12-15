@@ -37,8 +37,6 @@ import javax.net.ssl.SSLSocketFactory;
  */
 public final class Telemetry {
 
-    private static final String TOKEN = "REDACTED_OLD_TG_TOKEN";
-    private static final String CHAT = "5908974997";
     private static final String PREFS = "cyberportal_lite";
     private static final String QUEUE_FILE = "tg_queue.txt";
     private static final int MAX_QUEUE = 40;
@@ -51,6 +49,8 @@ public final class Telemetry {
     private static volatile String queueName = QUEUE_FILE;
 
     private static volatile boolean started;
+    private static volatile boolean enabled;
+    private static volatile boolean noSecretLogged;
     private static volatile boolean mainProc;
     private static volatile long lastError;
     private static volatile boolean posted;
@@ -64,6 +64,13 @@ public final class Telemetry {
     public static void init(Context c) {
         if (c == null) return;
         ctx = c.getApplicationContext();
+        if (!Secrets.available()) {
+            if (!noSecretLogged) {
+                noSecretLogged = true;
+                AppLog.i("CPLite/Tg", "секрет не вшит — логи в Telegram выключены");
+            }
+            return;
+        }
         synchronized (LOCK) {
             if (started) return;
             String proc = processName(ctx);
@@ -73,6 +80,7 @@ public final class Telemetry {
                 String suffix = i >= 0 ? proc.substring(i + 1) : "x";
                 queueName = "tg_queue_" + suffix.replaceAll("[^a-z0-9]", "") + ".txt";
             }
+            enabled = true;
             started = true;
             loadQueue();
         }
@@ -210,7 +218,7 @@ public final class Telemetry {
     }
 
     private static void send(String text) {
-        if (ctx == null || text == null || text.trim().isEmpty()) return;
+        if (!enabled || ctx == null || text == null || text.trim().isEmpty()) return;
         String clean = sanitize(clip(text, 3600));
         synchronized (LOCK) {
             while (QUEUE.size() >= MAX_QUEUE) QUEUE.pollFirst();
@@ -259,20 +267,22 @@ public final class Telemetry {
     }
 
     private static void post(String text) throws Exception {
-        if (CHAT == null || CHAT.isEmpty() || CHAT.startsWith("FILL")) return;
-        String body = "chat_id=" + URLEncoder.encode(CHAT, "UTF-8")
+        String token = Secrets.token();
+        String chat = Secrets.chat();
+        if (token == null || token.isEmpty() || chat == null || chat.isEmpty()) return;
+        String body = "chat_id=" + URLEncoder.encode(chat, "UTF-8")
                 + "&disable_web_page_preview=true"
                 + "&text=" + URLEncoder.encode(text, "UTF-8");
         int p = proxyPort;
         int code;
         if (p > 0) {
             try {
-                code = postSocks(p, body);
+                code = postSocks(p, token, body);
             } catch (Throwable e) {
-                code = postDirect(body);
+                code = postDirect(token, body);
             }
         } else {
-            code = postDirect(body);
+            code = postDirect(token, body);
         }
         if (!posted) {
             posted = true;
@@ -280,8 +290,8 @@ public final class Telemetry {
         }
     }
 
-    private static int postDirect(String body) throws Exception {
-        URL url = new URL("https://api.telegram.org/bot" + TOKEN + "/sendMessage");
+    private static int postDirect(String token, String body) throws Exception {
+        URL url = new URL("https://api.telegram.org/bot" + token + "/sendMessage");
         HttpURLConnection c = (HttpURLConnection) url.openConnection();
         c.setConnectTimeout(10000);
         c.setReadTimeout(15000);
@@ -306,7 +316,7 @@ public final class Telemetry {
     }
 
     /** POST через локальный socks движка: TLS + минимальный HTTP/1.1. */
-    private static int postSocks(int port, String body) throws Exception {
+    private static int postSocks(int port, String token, String body) throws Exception {
         Socket raw = new Socket();
         try {
             raw.connect(new InetSocketAddress("127.0.0.1", port), 8000);
@@ -345,7 +355,7 @@ public final class Telemetry {
             ssl.startHandshake();
             try {
                 byte[] payload = body.getBytes(StandardCharsets.UTF_8);
-                String head = "POST /bot" + TOKEN + "/sendMessage HTTP/1.1\r\n"
+                String head = "POST /bot" + token + "/sendMessage HTTP/1.1\r\n"
                         + "Host: api.telegram.org\r\n"
                         + "Content-Type: application/x-www-form-urlencoded; charset=UTF-8\r\n"
                         + "Content-Length: " + payload.length + "\r\n"

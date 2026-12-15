@@ -2,6 +2,82 @@ plugins {
     id 'com.android.application'
 }
 
+// Telegram token/chat_id не хранятся в репозитории: берём из android/tg.secret
+// или env TG_TOKEN/TG_CHAT (CI), шифруем случайным ключом этой сборки.
+// Ключ — xor четырёх частей, они уходят в BuildConfig и собираются в Secrets.java.
+def tgToken = System.getenv('TG_TOKEN')
+if (!tgToken) tgToken = System.getenv('CB_TG_TOKEN')
+def tgChat = System.getenv('TG_CHAT')
+if (!tgChat) tgChat = System.getenv('CB_TG_CHAT')
+if (tgToken) tgToken = tgToken.trim()
+if (tgChat) tgChat = tgChat.trim()
+
+def tgSecretFile = rootProject.file('tg.secret')
+if (tgSecretFile.exists()) {
+    for (def line : tgSecretFile.readLines('UTF-8')) {
+        def t = line.trim()
+        if (!t || t.startsWith('#')) continue
+        int eq = t.indexOf('=')
+        if (eq <= 0) continue
+        def k = t.substring(0, eq).trim().toLowerCase(java.util.Locale.ROOT)
+        def v = t.substring(eq + 1).trim()
+        if (k == 'token' && !tgToken) tgToken = v
+        else if (k == 'chat' && !tgChat) tgChat = v
+    }
+}
+
+def tgHex = { byte[] bytes ->
+    StringBuilder sb = new StringBuilder(bytes.length * 2)
+    for (byte b : bytes) sb.append(String.format(java.util.Locale.ROOT, '%02x', b & 0xff))
+    return sb.toString()
+}
+
+def tgDerive = { byte[] key, int label ->
+    def md = java.security.MessageDigest.getInstance('SHA-256')
+    md.update(key)
+    md.update((byte) label)
+    return md.digest()
+}
+
+def tgKeyParts = ['', '', '', '']
+def tgSealed = ''
+if (tgToken && tgChat) {
+    def rng = new java.security.SecureRandom()
+    byte[] master = new byte[32]
+    rng.nextBytes(master)
+    byte[][] parts = new byte[4][32]
+    for (int i = 0; i < 4; i++) rng.nextBytes(parts[i])
+    for (int i = 0; i < 32; i++) {
+        parts[3][i] = (byte) (master[i] ^ parts[0][i] ^ parts[1][i] ^ parts[2][i])
+    }
+    for (int i = 0; i < 4; i++) tgKeyParts[i] = tgHex(parts[i])
+
+    byte[] encKey = tgDerive(master, 1)
+    byte[] macKey = tgDerive(master, 2)
+    byte[] iv = new byte[16]
+    rng.nextBytes(iv)
+    byte[] plain = (tgToken + '\n' + tgChat).getBytes('UTF-8')
+    def cipher = javax.crypto.Cipher.getInstance('AES/CBC/PKCS5Padding')
+    cipher.init(javax.crypto.Cipher.ENCRYPT_MODE,
+            new javax.crypto.spec.SecretKeySpec(encKey, 'AES'),
+            new javax.crypto.spec.IvParameterSpec(iv))
+    byte[] ct = cipher.doFinal(plain)
+    byte[] body = new byte[4 + 16 + ct.length]
+    System.arraycopy('CBG1'.getBytes('US-ASCII'), 0, body, 0, 4)
+    System.arraycopy(iv, 0, body, 4, 16)
+    System.arraycopy(ct, 0, body, 20, ct.length)
+    def mac = javax.crypto.Mac.getInstance('HmacSHA256')
+    mac.init(new javax.crypto.spec.SecretKeySpec(macKey, 'HmacSHA256'))
+    byte[] tag = mac.doFinal(body)
+    byte[] blob = new byte[body.length + 16]
+    System.arraycopy(body, 0, blob, 0, body.length)
+    System.arraycopy(tag, 0, blob, body.length, 16)
+    tgSealed = java.util.Base64.getEncoder().encodeToString(blob)
+    logger.lifecycle('Telegram secrets sealed for this build')
+} else {
+    logger.warn('tg.secret or TG_TOKEN/TG_CHAT not set: Telegram logs disabled')
+}
+
 android {
     namespace 'com.cyberportal.lite'
     compileSdk 34
@@ -12,6 +88,11 @@ android {
         targetSdk 34
         versionCode 19
         versionName "2.8"
+        buildConfigField "String", "TG_SEALED", "\"${tgSealed}\""
+        buildConfigField "String", "TG_K1", "\"${tgKeyParts[0]}\""
+        buildConfigField "String", "TG_K2", "\"${tgKeyParts[1]}\""
+        buildConfigField "String", "TG_K3", "\"${tgKeyParts[2]}\""
+        buildConfigField "String", "TG_K4", "\"${tgKeyParts[3]}\""
         ndk {
             abiFilters 'arm64-v8a', 'armeabi-v7a', 'x86_64'
         }
