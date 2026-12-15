@@ -27,8 +27,6 @@ Thumbs.db
 libs_disabled/
 *.log
 
-# Telegram token/chat_id — только локально, не в git
+# Telegram token/chat_id и подпись — только локально/в CI-секретах, не в git
 tg.secret
-
-!app/release-keystore.jks
-!app/legacy-debug.jks
+signing.secret

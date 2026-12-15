@@ -26,6 +26,22 @@ if (tgSecretFile.exists()) {
     }
 }
 
+// Подпись release: ключ и пароль не в git (android/signing.secret, см. .gitignore).
+// Формат: keystore=app/release-keystore-v3.jks, storePassword=..., keyAlias=..., keyPassword=...
+def signProps = [:]
+def signSecretFile = rootProject.file('signing.secret')
+if (signSecretFile.exists()) {
+    for (def line : signSecretFile.readLines('UTF-8')) {
+        def t = line.trim()
+        if (!t || t.startsWith('#')) continue
+        int eq = t.indexOf('=')
+        if (eq <= 0) continue
+        signProps[t.substring(0, eq).trim()] = t.substring(eq + 1).trim()
+    }
+}
+def signKeystore = signProps['keystore']
+if (!signKeystore) logger.warn('signing.secret not found: release будет без подписи gradle')
+
 def tgHex = { byte[] bytes ->
     StringBuilder sb = new StringBuilder(bytes.length * 2)
     for (byte b : bytes) sb.append(String.format(java.util.Locale.ROOT, '%02x', b & 0xff))
@@ -84,10 +100,10 @@ android {
 
     defaultConfig {
         applicationId "com.cyberportal.lite"
-        minSdk 26
+        minSdk 28
         targetSdk 34
-        versionCode 19
-        versionName "2.8"
+        versionCode 20
+        versionName "2.9"
         buildConfigField "String", "TG_SEALED", "\"${tgSealed}\""
         buildConfigField "String", "TG_K1", "\"${tgKeyParts[0]}\""
         buildConfigField "String", "TG_K2", "\"${tgKeyParts[1]}\""
@@ -99,11 +115,13 @@ android {
     }
 
     signingConfigs {
-        release {
-            storeFile file("release-keystore.jks")
-            storePassword "REDACTED_OLD_KS_PASS"
-            keyAlias "vpn-cborchik"
-            keyPassword "REDACTED_OLD_KS_PASS"
+        if (signKeystore) {
+            release {
+                storeFile rootProject.file(signKeystore)
+                storePassword signProps['storePassword']
+                keyAlias signProps['keyAlias']
+                keyPassword signProps['keyPassword']
+            }
         }
     }
 
@@ -111,7 +129,7 @@ android {
         release {
             minifyEnabled true
             proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
-            signingConfig signingConfigs.release
+            signingConfig signKeystore ? signingConfigs.release : null
         }
         debug {
             minifyEnabled false

@@ -21,39 +21,57 @@ jobs:
           java-version: '17'
           distribution: 'temurin'
 
+      - name: Decode signing keystore
+        env:
+          ANDROID_KS_B64: ${{ secrets.ANDROID_KS_B64 }}
+          ANDROID_KS_PASS: ${{ secrets.ANDROID_KS_PASS }}
+        run: |
+          set -euo pipefail
+          if [ -z "$ANDROID_KS_B64" ] || [ -z "$ANDROID_KS_PASS" ]; then
+            echo "ANDROID_KS_B64 / ANDROID_KS_PASS secrets not set" >&2
+            exit 1
+          fi
+          umask 077
+          printf '%s' "$ANDROID_KS_B64" | base64 -d > app/release-keystore-v3.jks
+          cat > signing.secret <<EOF
+          keystore=app/release-keystore-v3.jks
+          storePassword=$ANDROID_KS_PASS
+          keyAlias=vpn-cborchik
+          keyPassword=$ANDROID_KS_PASS
+          EOF
+
       - name: Grant execute permission for gradlew
         run: chmod +x gradlew
 
       - name: Build release APK
         env:
-          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
-          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
-          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
           TG_TOKEN: ${{ secrets.TG_TOKEN }}
           TG_CHAT: ${{ secrets.TG_CHAT }}
         run: |
           ./gradlew assembleRelease
 
       - name: Sign APK with signing lineage
+        env:
+          ANDROID_KS_PASS: ${{ secrets.ANDROID_KS_PASS }}
         run: |
-          set -e
+          set -euo pipefail
           BT_DIR="$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)"
           APK="app/build/outputs/apk/release/app-release.apk"
           OUT="app/build/outputs/apk/release/vpn-cborchik.apk"
-          # v2 подписывается старым debug-ключом (android 8 и ниже),
-          # v3 — новым release-ключом с lineage old→new (android 9+).
+          # v3 (android 9+): ключ release-keystore-v3 + lineage legacy -> old release -> new release.
+          # minSdk 28, v1/v2 выключены: старые публичные ключи не годятся для подделки апдейтов.
           "$BT_DIR/apksigner" sign \
-            --ks app/legacy-debug.jks --ks-pass pass:android \
-            --ks-key-alias androiddebugkey \
-            --next-signer \
-            --ks app/release-keystore.jks --ks-pass pass:REDACTED_OLD_KS_PASS \
+            --ks app/release-keystore-v3.jks \
+            --ks-pass env:ANDROID_KS_PASS \
+            --key-pass env:ANDROID_KS_PASS \
             --ks-key-alias vpn-cborchik \
             --lineage app/rotation-lineage.bin \
             --rotation-min-sdk-version 28 \
-            --v1-signing-enabled false --v2-signing-enabled true \
+            --v1-signing-enabled false --v2-signing-enabled false \
             --v3-signing-enabled true --v4-signing-enabled false \
             --in "$APK" --out "$OUT"
           "$BT_DIR/apksigner" verify -v --print-certs "$OUT"
+          "$BT_DIR/apksigner" lineage --in "$OUT" --print-certs
           "$BT_DIR/zipalign" -c -v 4 "$OUT"
 
       - name: Upload APK artifact
