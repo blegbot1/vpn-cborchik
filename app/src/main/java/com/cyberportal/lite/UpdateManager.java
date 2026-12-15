@@ -397,7 +397,14 @@ public final class UpdateManager {
             if (code != 200) {
                 throw new IOException("github " + code);
             }
-            return new JSONObject(readAll(c.getInputStream()));
+            long len = c.getContentLengthLong();
+            if (len > MAX_JSON) throw new IOException("ответ github слишком большой: " + len);
+            InputStream in = c.getInputStream();
+            try {
+                return new JSONObject(readAll(in, MAX_JSON));
+            } finally {
+                try { in.close(); } catch (Throwable ignored) { }
+            }
         } finally {
             c.disconnect();
         }
@@ -495,11 +502,19 @@ public final class UpdateManager {
         throw new IOException("слишком много редиректов");
     }
 
-    private static String readAll(InputStream in) throws IOException {
+    /** JSON-ответы GitHub (листинг релиза) небольшие: защита от OOM при подмене */
+    private static final long MAX_JSON = 4L * 1024L * 1024L;
+
+    private static String readAll(InputStream in, long maxBytes) throws IOException {
         java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream();
         byte[] buf = new byte[8192];
         int n;
-        while ((n = in.read(buf)) > 0) bos.write(buf, 0, n);
+        long total = 0;
+        while ((n = in.read(buf)) > 0) {
+            total += n;
+            if (total > maxBytes) throw new IOException("ответ больше допустимого размера");
+            bos.write(buf, 0, n);
+        }
         return new String(bos.toByteArray(), StandardCharsets.UTF_8);
     }
 

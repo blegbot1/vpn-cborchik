@@ -501,29 +501,66 @@ public final class ConfigParser {
 
     /** fetch subscription (base64 or plain list of share links) */
     public static String httpGet(String url) throws Exception {
-        java.net.URL u = new java.net.URL(url);
-        // только http/https: file:/jar:/ftp: раньше валили приложение ClassCastException
-        String proto = u.getProtocol() == null ? "" : u.getProtocol().toLowerCase(Locale.ROOT);
-        if (!proto.equals("http") && !proto.equals("https")) {
-            throw new IllegalArgumentException("поддерживаются только http/https");
-        }
-        java.net.URLConnection raw = u.openConnection();
-        if (!(raw instanceof java.net.HttpURLConnection)) {
-            throw new IllegalArgumentException("не http-соединение");
-        }
-        java.net.HttpURLConnection c = (java.net.HttpURLConnection) raw;
-        c.setConnectTimeout(20000);
-        c.setReadTimeout(25000);
-        c.setInstanceFollowRedirects(true);
-        c.setRequestProperty("User-Agent", "vpn-cborchik/1.0");
-        try {
-            int code = c.getResponseCode();
-            if (code < 200 || code >= 300) {
-                throw new IllegalStateException("http " + code);
+        // редиректы разворачиваем вручную: только http/https, не больше 5 прыжков,
+        // и после первого прыжка — никаких loopback/private-адресов. Иначе сервер
+        // подписки мог редиректом заставить загрузчик ходить на 127.0.0.1 (socks
+        // движка) или в локальную сеть (SSRF).
+        String cur = url;
+        for (int hop = 0; hop <= 5; hop++) {
+            java.net.URL u = new java.net.URL(cur);
+            // только http/https: file:/jar:/ftp: раньше валили приложение ClassCastException
+            String proto = u.getProtocol() == null ? "" : u.getProtocol().toLowerCase(Locale.ROOT);
+            if (!proto.equals("http") && !proto.equals("https")) {
+                throw new IllegalArgumentException("поддерживаются только http/https");
             }
-            return readAll(c.getInputStream());
-        } finally {
-            c.disconnect();
+            if (hop > 0) checkFetchHost(u);
+            java.net.URLConnection raw = u.openConnection();
+            if (!(raw instanceof java.net.HttpURLConnection)) {
+                throw new IllegalArgumentException("не http-соединение");
+            }
+            java.net.HttpURLConnection c = (java.net.HttpURLConnection) raw;
+            c.setConnectTimeout(20000);
+            c.setReadTimeout(25000);
+            c.setInstanceFollowRedirects(false);
+            c.setRequestProperty("User-Agent", "vpn-cborchik/1.0");
+            try {
+                int code = c.getResponseCode();
+                if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308) {
+                    String loc = c.getHeaderField("Location");
+                    if (loc == null || loc.isEmpty()) throw new IllegalStateException("редирект без Location");
+                    cur = new java.net.URL(u, loc).toString();
+                    continue;
+                }
+                if (code < 200 || code >= 300) {
+                    throw new IllegalStateException("http " + code);
+                }
+                return readAll(c.getInputStream());
+            } finally {
+                c.disconnect();
+            }
+        }
+        throw new IllegalStateException("слишком много редиректов");
+    }
+
+    /** хост после редиректа не должен быть локальным/приватным */
+    private static void checkFetchHost(java.net.URL u) throws Exception {
+        String host = u.getHost() == null ? "" : u.getHost().toLowerCase(Locale.ROOT);
+        if (host.isEmpty()) throw new IllegalArgumentException("пустой хост");
+        if (host.equals("localhost") || host.endsWith(".localhost") || host.endsWith(".local")) {
+            throw new IllegalArgumentException("локальный адрес запрещён: " + host);
+        }
+        java.net.InetAddress[] addrs;
+        try {
+            addrs = java.net.InetAddress.getAllByName(host);
+        } catch (Exception e) {
+            throw new IllegalArgumentException("не резолвится хост: " + host);
+        }
+        for (java.net.InetAddress a : addrs) {
+            if (a == null) continue;
+            if (a.isLoopbackAddress() || a.isLinkLocalAddress() || a.isSiteLocalAddress()
+                    || a.isAnyLocalAddress() || a.isMulticastAddress()) {
+                throw new IllegalArgumentException("локальный адрес запрещён: " + host);
+            }
         }
     }
 

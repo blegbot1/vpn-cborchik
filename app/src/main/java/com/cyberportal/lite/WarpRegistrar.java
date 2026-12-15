@@ -402,24 +402,35 @@ public final class WarpRegistrar {
 
         // состав обманок: под чужой протокол + чистый шум; число задаёт пользователь.
         // Ключи I1..In обязаны идти подряд — поэтому нумеруем по порядку.
-        // protokol-like обманки идут первыми: если пользователь включил их, они
-        // должны попасть в окно I1..I5 (движок знает ровно пять слотов I).
-        List<String> decoys = new ArrayList<>();
-        if (o.fakeQuic) decoys.add(quicLikeInitial());
-        if (o.fakeTls) decoys.add(tlsLikeHello(o.randomSni));
-        if (o.fakeIke) decoys.add(ikeLikeInit());
-        if (o.fakeStun) decoys.add(stunLikeBind());
-        if (o.fakeDtls) decoys.add(dtlsLikeHello());
-        if (o.fakeDns) decoys.add(dnsLikeQuery());
-        if (o.fakeNtp) decoys.add(ntpLikeQuery());
+        // amneziawg-go (send.go) шлёт ipackets[0..4] (I1..I5) ПЕРЕД Jc и самим
+        // handshake, поэтому I1 — первая датаграмма после паузы. Шум (<r>/<rc>/
+        // <rd>/<t>) имеет случайный первый байт и с шансом 4/256 начинается с
+        // типа WireGuard 0x01..0x04 — подарок DPI. Поэтому I1 всегда протокольная
+        // обманка (QUIC/TLS/IKE/STUN/DTLS/DNS/NTP), а I2..In мешаются из остатка.
+        List<String> proto = new ArrayList<>();
+        if (o.fakeQuic) proto.add(quicLikeInitial());
+        if (o.fakeTls) proto.add(tlsLikeHello(o.randomSni));
+        if (o.fakeIke) proto.add(ikeLikeInit());
+        if (o.fakeStun) proto.add(stunLikeBind());
+        if (o.fakeDtls) proto.add(dtlsLikeHello());
+        if (o.fakeDns) proto.add(dnsLikeQuery());
+        if (o.fakeNtp) proto.add(ntpLikeQuery());
+        List<String> noise = new ArrayList<>();
         // шумовые обманки всегда в пуле: набор и порядок I1..I5 меняются
         // каждый коннект, а не повторяют один и тот же список протоколов
-        for (int i = 0; i < 5; i++) decoys.add(noiseDecoy());
-        // антибан: порядок протоколов мешаем — иначе первой всегда летит одна и
-        // та же обманка, и это снова устойчивый фингерпринт для DPI
-        if (o.shuffleDecoys) {
-            for (int i = decoys.size() - 1; i > 0; i--) {
-                int j = RNG.nextInt(i + 1);
+        for (int i = 0; i < 5; i++) noise.add(noiseDecoy());
+        List<String> decoys = new ArrayList<>();
+        if (!proto.isEmpty()) {
+            int p = RNG.nextInt(proto.size());
+            decoys.add(proto.remove(p));
+        }
+        decoys.addAll(proto);
+        decoys.addAll(noise);
+        // антибан: порядок I2..In мешаем — иначе после первой всегда одна и та же
+        // последовательность протоколов, и это снова устойчивый фингерпринт для DPI
+        if (o.shuffleDecoys && decoys.size() > 2) {
+            for (int i = decoys.size() - 1; i > 1; i--) {
+                int j = 1 + RNG.nextInt(i);
                 String tmp = decoys.get(i);
                 decoys.set(i, decoys.get(j));
                 decoys.set(j, tmp);
@@ -915,12 +926,20 @@ public final class WarpRegistrar {
         }
     }
 
+    /** предел ответа API: JSON регистрации ~2 КБ, всё что больше — мусор/подмена */
+    private static final int MAX_RESPONSE = 1024 * 1024;
+
     private static String readAll(InputStream in) throws Exception {
         if (in == null) return "";
         ByteArrayOutputStream bos = new ByteArrayOutputStream();
         byte[] buf = new byte[8192];
         int n;
-        while ((n = in.read(buf)) > 0) bos.write(buf, 0, n);
+        int total = 0;
+        while ((n = in.read(buf)) > 0) {
+            total += n;
+            if (total > MAX_RESPONSE) throw new IllegalStateException("ответ API больше " + (MAX_RESPONSE / 1024) + " КБ");
+            bos.write(buf, 0, n);
+        }
         in.close();
         return new String(bos.toByteArray(), StandardCharsets.UTF_8);
     }
