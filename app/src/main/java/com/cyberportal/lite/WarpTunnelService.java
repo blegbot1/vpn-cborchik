@@ -620,7 +620,10 @@ public class WarpTunnelService extends VpnService {
             int eq = t.indexOf('=');
             if (eq < 0) continue;
             if (!t.substring(0, eq).trim().equalsIgnoreCase("endpoint")) continue;
-            lines[i] = "Endpoint = " + host + ":" + port;
+            // IPv6-литерал в Endpoint обязан быть в скобках: [2606:...]:2408
+            String hostPart = host != null && host.contains(":") && !host.startsWith("[")
+                    ? "[" + host + "]" : host;
+            lines[i] = "Endpoint = " + hostPart + ":" + port;
             break;
         }
         return String.join("\n", lines);
