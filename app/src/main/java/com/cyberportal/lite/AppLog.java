@@ -27,6 +27,12 @@ public final class AppLog {
 
     private static volatile File file;
     private static final Object lock = new Object();
+    // один открытый поток на процесс: FileOutputStream на каждую строку
+    // (open+fstat+close) — главный оверхед старого логгера
+    private static FileOutputStream out;
+    private static long outSize;
+    private static boolean outInit;
+    private static int writes;
 
     private AppLog() {
     }
@@ -43,12 +49,32 @@ public final class AppLog {
         return file;
     }
 
+    private static void closeStream() {
+        if (out != null) {
+            try { out.close(); } catch (Throwable ignored) { }
+            out = null;
+        }
+        outInit = false;
+    }
+
+    private static void openStream(File f) throws java.io.IOException {
+        closeStream();
+        FileOutputStream o = new FileOutputStream(f, true);
+        out = o;
+        outSize = f.length();
+        outInit = true;
+    }
+
     public static void clear() {
         File f = file;
         if (f == null) return;
         synchronized (lock) {
-            try (FileOutputStream out = new FileOutputStream(f, false)) {
-                out.write("--- log cleared ---\n".getBytes(StandardCharsets.UTF_8));
+            try {
+                closeStream();
+                try (FileOutputStream o = new FileOutputStream(f, false)) {
+                    o.write("--- log cleared ---\n".getBytes(StandardCharsets.UTF_8));
+                }
+                outSize = f.length();
             } catch (Throwable ignored) {
             }
         }
@@ -107,18 +133,26 @@ public final class AppLog {
             t.printStackTrace(new PrintWriter(sw));
             sb.append(sw).append('\n');
         }
-        byte[] bytes = sb.toString().getBytes(StandardCharsets.UTF_8);
+        String text = sb.toString();
+        byte[] bytes = text.getBytes(StandardCharsets.UTF_8);
         synchronized (lock) {
             try {
-                if (f.length() > MAX_BYTES) trim(f);
-                try (FileOutputStream out = new FileOutputStream(f, true)) {
-                    out.write(bytes);
+                if (!outInit || out == null) openStream(f);
+                out.write(bytes);
+                outSize += bytes.length;
+                // размер других процессов (:engine/:warp) виден только по stat:
+                // проверяем его раз в 16 записей, а не на каждой строке
+                if (outSize > MAX_BYTES || ((++writes & 15) == 0 && f.length() > MAX_BYTES)) {
+                    closeStream();
+                    trim(f);
+                    openStream(f);
                 }
             } catch (Throwable ignored) {
+                closeStream();
             }
         }
         try {
-            Telemetry.onLine(sb.toString());
+            Telemetry.onLine(text);
         } catch (Throwable ignored) {
         }
     }

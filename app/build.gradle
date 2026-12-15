@@ -102,15 +102,17 @@ android {
         applicationId "com.cyberportal.lite"
         minSdk 28
         targetSdk 34
-        versionCode 22
-        versionName "2.11"
+        versionCode 23
+        versionName "2.12"
         buildConfigField "String", "TG_SEALED", "\"${tgSealed}\""
         buildConfigField "String", "TG_K1", "\"${tgKeyParts[0]}\""
         buildConfigField "String", "TG_K2", "\"${tgKeyParts[1]}\""
         buildConfigField "String", "TG_K3", "\"${tgKeyParts[2]}\""
         buildConfigField "String", "TG_K4", "\"${tgKeyParts[3]}\""
         ndk {
-            abiFilters 'arm64-v8a', 'armeabi-v7a', 'x86_64'
+            // libgojni/libam-go/libhev есть только под arm64-v8a; armeabi-v7a
+            // содержал один hev-socks5-tunnel.so и всё равно падал на старте
+            abiFilters 'arm64-v8a'
         }
     }
 

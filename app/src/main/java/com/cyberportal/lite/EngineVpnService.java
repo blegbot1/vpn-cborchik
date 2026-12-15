@@ -470,7 +470,8 @@ public class EngineVpnService extends VpnService {
                     // зато не дёргаем SOCKS-порт движка лишними коннектами
                     ping = Stats.pingTcp("1.1.1.1", 443, 2500);
                 }
-                updateNotification(Stats.line(rxSpeed, txSpeed, ping));
+                // уведомление раз в 4 с, broadcast для UI — каждые 2 с
+                if (tick % 2 == 0) updateNotification(Stats.line(rxSpeed, txSpeed, ping));
                 broadcastStats(rxSpeed, txSpeed, ping, rx, tx);
             }
         }, "engine-stats");

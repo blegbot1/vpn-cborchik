@@ -174,6 +174,8 @@ public final class WarpRegistrar {
         if (o.mtuAuto) safeMtu = MTU_POOL[RNG.nextInt(MTU_POOL.length)];
         int safePort = port > 0 && port < 65536 ? port : DEFAULT_PORT;
         int safeKa = keepalive < 0 ? DEFAULT_KEEPALIVE : Math.min(keepalive, 3600);
+        // keepalive ±5 с: ровные 25 с у всех — узнаваемый ритм, серверу разница не важна
+        if (safeKa > 0) safeKa = clamp(safeKa + RNG.nextInt(11) - 5, 10, 3600);
         String safeDns = dns == null || dns.trim().isEmpty() ? DEFAULT_DNS : dns.trim();
 
         String priv = "";
@@ -410,6 +412,9 @@ public final class WarpRegistrar {
         if (o.fakeDtls) decoys.add(dtlsLikeHello());
         if (o.fakeDns) decoys.add(dnsLikeQuery());
         if (o.fakeNtp) decoys.add(ntpLikeQuery());
+        // шумовые обманки всегда в пуле: набор и порядок I1..I5 меняются
+        // каждый коннект, а не повторяют один и тот же список протоколов
+        for (int i = 0; i < 5; i++) decoys.add(noiseDecoy());
         // антибан: порядок протоколов мешаем — иначе первой всегда летит одна и
         // та же обманка, и это снова устойчивый фингерпринт для DPI
         if (o.shuffleDecoys) {
@@ -420,12 +425,25 @@ public final class WarpRegistrar {
                 decoys.set(j, tmp);
             }
         }
-        decoys.add("<b 0x" + hex(12 + RNG.nextInt(20)) + ">");
-        decoys.add("<r " + (6 + RNG.nextInt(22)) + ">");
         // AmneziaWG знает ровно I1..I5 — больше пяти не поставить
-        int n = clamp(o.decoys, 2, Math.min(decoys.size(), 5));
+        int n = o.decoys + RNG.nextInt(3) - 1;
+        if (o.aggressive && RNG.nextInt(2) == 0) n++;
+        n = clamp(n, 2, Math.min(decoys.size(), 5));
         for (int i = 0; i < n; i++) out.add("I" + (i + 1) + " = " + decoys.get(i));
         return out;
+    }
+
+    /** случайная шумовая обманка цепочкой тегов amneziawg v3
+     *  (b — байты, r — случайные байты, rc — буквы, rd — цифры, t — время). */
+    private static String noiseDecoy() {
+        switch (RNG.nextInt(6)) {
+            case 0: return "<r " + (12 + RNG.nextInt(60)) + ">";
+            case 1: return "<b 0x" + hex(14 + RNG.nextInt(34)) + "><r " + (4 + RNG.nextInt(20)) + ">";
+            case 2: return "<rc " + (10 + RNG.nextInt(26)) + "><rd " + (4 + RNG.nextInt(8)) + ">";
+            case 3: return "<rd " + (8 + RNG.nextInt(20)) + "><t><r " + (4 + RNG.nextInt(16)) + ">";
+            case 4: return "<t><b 0x" + hex(10 + RNG.nextInt(30)) + ">";
+            default: return "<rc " + (8 + RNG.nextInt(16)) + "><b 0x" + hex(8 + RNG.nextInt(24)) + "><t>";
+        }
     }
 
     /**
@@ -468,12 +486,32 @@ public final class WarpRegistrar {
                 continue;
             }
             if (inIface && isAwgKey(t)) continue;
+            if (inIface) {
+                int eq = t.indexOf('=');
+                if (eq > 0 && t.substring(0, eq).trim().equalsIgnoreCase("persistentkeepalive")) {
+                    sb.append(jitterKeepaliveLine(t)).append('\n');
+                    continue;
+                }
+            }
             sb.append(line).append('\n');
         }
         if (!injected) {
             for (String a : awg) sb.append(a).append('\n');
         }
         return sb.toString();
+    }
+
+    private static int parseIntSafe(String s, int fallback) {
+        try { return Integer.parseInt(s); } catch (Throwable t) { return fallback; }
+    }
+
+    /** PersistentKeepalive ±5 с на каждый коннект; 0 (выключен) не трогаем. */
+    private static String jitterKeepaliveLine(String line) {
+        int eq = line.indexOf('=');
+        if (eq < 0) return line;
+        int val = parseIntSafe(line.substring(eq + 1).trim(), 0);
+        if (val <= 0) return line;
+        return "PersistentKeepalive = " + clamp(val + RNG.nextInt(11) - 5, 10, 3600);
     }
 
     private static boolean isAwgKey(String line) {
@@ -488,12 +526,12 @@ public final class WarpRegistrar {
         return c == 'S' || c == 'H' || c == 'I';
     }
 
+    private static final char[] HEX_DIGITS = "0123456789abcdef".toCharArray();
+
     private static String hex(int n) {
         byte[] b = new byte[n];
         RNG.nextBytes(b);
-        StringBuilder sb = new StringBuilder(n * 2);
-        for (byte x : b) sb.append(String.format(Locale.ROOT, "%02x", x & 0xFF));
-        return sb.toString();
+        return toHex(b);
     }
 
     /** Минимально валидный заголовок QUIC Initial (long header), payload мусорный. */
@@ -515,16 +553,33 @@ public final class WarpRegistrar {
     /** правдоподобные SNI: TLS-обманка выглядит как рукопожатие к популярному сайту. */
     private static final String[] SNI_POOL = {
             "www.microsoft.com", "update.microsoft.com", "login.live.com",
+            "login.microsoftonline.com", "outlook.office365.com",
             "www.google.com", "fonts.gstatic.com", "www.bing.com",
+            "i.ytimg.com", "rr1---sn.googlevideo.com",
             "cdn.jsdelivr.net", "www.cloudflare.com", "cdn.cloudflare.net",
-            "www.apple.com", "ocsp.apple.com", "static.cloudflareinsights.com",
-            "www.amazon.com", "telemetry.mozilla.org", "cdnjs.cloudflare.com"
+            "static.cloudflareinsights.com", "cdnjs.cloudflare.com",
+            "www.apple.com", "ocsp.apple.com", "www.icloud.com", "updates.cdn-apple.com",
+            "www.amazon.com", "telemetry.mozilla.org",
+            "github.com", "api.github.com", "objects.githubusercontent.com",
+            "www.netflix.com", "www.instagram.com", "static.xx.fbcdn.net",
+            "graph.facebook.com", "www.whatsapp.com", "v.whatsapp.net",
+            "www.dropbox.com", "www.linkedin.com", "www.wikipedia.org",
+            "upload.wikimedia.org", "cdn.discordapp.com", "discord.com",
+            "steamcommunity.com", "store.steampowered.com",
+            "api.telegram.org", "t.me", "www.tiktok.com",
+            "www.speedtest.net", "yastatic.net", "mc.yandex.ru",
+            "www.ozon.ru", "cdn1.ozone.ru", "www.wildberries.ru"
+    };
+
+    private static final String[] CIPHER_POOL = {
+            "1301", "1302", "1303", "c02b", "c02f", "c030", "cca8", "cca9", "009c", "002f"
     };
 
     /**
      * TLS ClientHello. Если sni — собирается настоящий ClientHello с расширением
-     * server_name и живым именем из пула (такой UDP-пакет DPI читает как обычный
-     * HTTPS-старт). Иначе — прежний «шумовой» вариант с валидным record-заголовком.
+     * server_name и живым именем из пула; случайные session id, набор шифров и
+     * padding-расширение меняют размер и байты каждого пакета. Иначе — «шумовой»
+     * вариант с валидным record-заголовком.
      */
     private static String tlsLikeHello(boolean sni) {
         if (!sni) {
@@ -544,21 +599,34 @@ public final class WarpRegistrar {
         int nameLen = name.length;
         int listLen = 1 + 2 + nameLen;          // name_type + name_len + имя
         int sniExtLen = 2 + listLen;            // server_name_list с префиксом длины
-        int extBlock = 4 + sniExtLen;           // extension: type(2) + len(2) + тело
-        int hsLen = 2 + 32 + 1 + 4 + 2 + 2 + extBlock; // ver + random + sid + ciphers + comp + ext_len + exts
+        int sniExtBlock = 4 + sniExtLen;        // extension: type(2) + len(2) + тело
+        int nCiphers = 1 + RNG.nextInt(4);
+        int cipherBytes = 2 + nCiphers * 2;     // длина списка + наборы
+        int sidLen = RNG.nextInt(2) == 0 ? 0 : 32;
+        int padLen = RNG.nextInt(2) == 0 ? 0 : RNG.nextInt(260);
+        int padBlock = padLen > 0 ? 4 + padLen : 0;
+        int extBlock = sniExtBlock + padBlock;
+        // ver + random + sid_len + sid + ciphers + comp(2) + ext_len(2) + exts
+        int hsLen = 2 + 32 + 1 + sidLen + cipherBytes + 2 + 2 + extBlock;
         int recLen = hsLen + 4;
         byte[] rnd = new byte[32];
         RNG.nextBytes(rnd);
 
-        StringBuilder sb = new StringBuilder();
+        StringBuilder sb = new StringBuilder(hsLen * 2 + 64);
         sb.append("160301");
         sb.append(String.format(Locale.ROOT, "%04x", recLen & 0xFFFF));
         sb.append("01");
         sb.append(String.format(Locale.ROOT, "%06x", hsLen & 0xFFFFFF));
         sb.append("0303");                                     // версия клиента
         sb.append(toHex(rnd));                                 // client random
-        sb.append("00");                                       // session id: пусто
-        sb.append("00021301");                                 // cipher suites: TLS_AES_128_GCM_SHA256
+        sb.append(String.format(Locale.ROOT, "%02x", sidLen));
+        if (sidLen > 0) {
+            byte[] sid = new byte[sidLen];
+            RNG.nextBytes(sid);
+            sb.append(toHex(sid));                             // session id
+        }
+        sb.append(String.format(Locale.ROOT, "%04x", nCiphers * 2));
+        for (int i = 0; i < nCiphers; i++) sb.append(CIPHER_POOL[RNG.nextInt(CIPHER_POOL.length)]);
         sb.append("0100");                                     // compression: null
         sb.append(String.format(Locale.ROOT, "%04x", extBlock & 0xFFFF));
         sb.append("0000");                                     // расширение server_name
@@ -567,21 +635,36 @@ public final class WarpRegistrar {
         sb.append("00");                                       // name_type: host_name
         sb.append(String.format(Locale.ROOT, "%04x", nameLen & 0xFFFF));
         sb.append(toHex(name));
+        if (padLen > 0) {
+            sb.append("0015");                                 // padding extension
+            sb.append(String.format(Locale.ROOT, "%04x", padLen & 0xFFFF));
+            for (int i = 0; i < padLen; i++) sb.append("00");
+        }
         return "<b 0x" + sb + ">";
     }
 
-    /** DNS-запрос: заголовок + случайное имя, чтобы трафик читался как DNS. */
+    private static final String DNS_ALPHABET = "abcdefghijklmnopqrstuvwxyz0123456789";
+
+    /** DNS-запрос: обычный (RD=1) или mDNS-подобный, имя из валидных LDH-символов. */
     private static String dnsLikeQuery() {
+        boolean mdns = RNG.nextInt(2) == 0;
+        int n = 5 + RNG.nextInt(9);
+        char[] label = new char[n];
+        label[0] = (char) ('a' + RNG.nextInt(26));
+        for (int i = 1; i < n; i++) label[i] = DNS_ALPHABET.charAt(RNG.nextInt(DNS_ALPHABET.length()));
         byte[] id = new byte[2];
         RNG.nextBytes(id);
-        byte[] label = new byte[4 + RNG.nextInt(10)];
-        RNG.nextBytes(label);
         StringBuilder sb = new StringBuilder();
         sb.append(toHex(id));
-        sb.append("0100");              // recursion desired
+        sb.append(mdns ? "0000" : "0100");
         sb.append("0001000000000000");  // qd=1
-        sb.append(String.format(Locale.ROOT, "%02x", label.length & 0x3F));
-        sb.append(toHex(label));
+        sb.append(String.format(Locale.ROOT, "%02x", n));
+        sb.append(toHex(new String(label).getBytes(StandardCharsets.US_ASCII)));
+        if (mdns) {
+            sb.append("05");
+            sb.append(toHex("local".getBytes(StandardCharsets.US_ASCII)));
+        }
+        sb.append("00");
         sb.append("0000010001");        // type A, class IN
         return "<b 0x" + sb + ">";
     }
@@ -663,15 +746,19 @@ public final class WarpRegistrar {
     private static String ntpLikeQuery() {
         byte[] pkt = new byte[48];
         RNG.nextBytes(pkt);
-        pkt[0] = 0x23;
+        pkt[0] = RNG.nextInt(2) == 0 ? (byte) 0x23 : (byte) 0x1b; // NTPv4/NTPv3 client
         for (int i = 1; i < 40; i++) pkt[i] = 0;
         return "<b 0x" + toHex(pkt) + ">";
     }
 
     private static String toHex(byte[] b) {
-        StringBuilder sb = new StringBuilder(b.length * 2);
-        for (byte x : b) sb.append(String.format(Locale.ROOT, "%02x", x & 0xFF));
-        return sb.toString();
+        char[] c = new char[b.length * 2];
+        for (int i = 0; i < b.length; i++) {
+            int x = b[i] & 0xFF;
+            c[i * 2] = HEX_DIGITS[x >> 4];
+            c[i * 2 + 1] = HEX_DIGITS[x & 15];
+        }
+        return new String(c);
     }
 
     // ------------------------------------------------------------ helpers

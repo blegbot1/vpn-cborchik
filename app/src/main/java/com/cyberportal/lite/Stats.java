@@ -58,28 +58,92 @@ public final class Stats {
         }
     }
 
+    /** Ручной разбор UAPI по индексам: без split/trim/substring на каждую строку. */
     public static Uapi parseUapi(String text) {
         Uapi u = new Uapi();
         if (text == null) return u;
-        for (String line : text.split("\n")) {
-            String t = line.trim();
-            int eq = t.indexOf('=');
-            if (eq <= 0) continue;
-            String k = t.substring(0, eq).trim();
-            String v = t.substring(eq + 1).trim();
-            try {
-                switch (k) {
-                    case "rx_bytes": u.rx += Long.parseLong(v); break;
-                    case "tx_bytes": u.tx += Long.parseLong(v); break;
-                    case "last_handshake_time_sec": u.handshakeSec = Long.parseLong(v); break;
-                    case "last_handshake_time_nsec": u.handshakeNsec = Long.parseLong(v); break;
-                    case "endpoint": u.endpoint = v; break;
-                    default: break;
+        int len = text.length();
+        int pos = 0;
+        while (pos < len) {
+            int end = text.indexOf('\n', pos);
+            if (end < 0) end = len;
+            int s = pos, e = end;
+            while (s < e && text.charAt(s) <= ' ') s++;
+            while (e > s && text.charAt(e - 1) <= ' ') e--;
+            int eq = text.indexOf('=', s);
+            if (eq > s && eq < e) {
+                int ks = s, ke = eq;
+                while (ks < ke && text.charAt(ks) <= ' ') ks++;
+                while (ke > ks && text.charAt(ke - 1) <= ' ') ke--;
+                int vs = eq + 1, ve = e;
+                while (vs < ve && text.charAt(vs) <= ' ') vs++;
+                while (ve > vs && text.charAt(ve - 1) <= ' ') ve--;
+                if (region(text, ks, ke, "rx_bytes")) {
+                    long v = parseLong(text, vs, ve);
+                    if (v != Long.MIN_VALUE) u.rx += v;
+                } else if (region(text, ks, ke, "tx_bytes")) {
+                    long v = parseLong(text, vs, ve);
+                    if (v != Long.MIN_VALUE) u.tx += v;
+                } else if (region(text, ks, ke, "last_handshake_time_sec")) {
+                    long v = parseLong(text, vs, ve);
+                    if (v != Long.MIN_VALUE) u.handshakeSec = v;
+                } else if (region(text, ks, ke, "last_handshake_time_nsec")) {
+                    long v = parseLong(text, vs, ve);
+                    if (v != Long.MIN_VALUE) u.handshakeNsec = v;
+                } else if (region(text, ks, ke, "endpoint")) {
+                    u.endpoint = text.substring(vs, ve);
                 }
-            } catch (Throwable ignored) {
             }
+            pos = end + 1;
         }
         return u;
+    }
+
+    /** Быстрое извлечение last_handshake_time_sec без разбора остальных полей. */
+    public static long uapiHandshakeSec(String text) {
+        if (text == null) return 0;
+        int len = text.length();
+        int pos = 0;
+        while (pos < len) {
+            int end = text.indexOf('\n', pos);
+            if (end < 0) end = len;
+            int s = pos;
+            while (s < end && text.charAt(s) <= ' ') s++;
+            if (end - s >= 24 && text.startsWith("last_handshake_time_sec=", s)) {
+                int vs = s + 24;
+                int ve = end;
+                while (vs < ve && text.charAt(vs) <= ' ') vs++;
+                while (ve > vs && text.charAt(ve - 1) <= ' ') ve--;
+                long v = parseLong(text, vs, ve);
+                return v == Long.MIN_VALUE ? 0 : v;
+            }
+            pos = end + 1;
+        }
+        return 0;
+    }
+
+    private static boolean region(String s, int start, int end, String key) {
+        return end - start == key.length() && s.regionMatches(start, key, 0, key.length());
+    }
+
+    /** Десятичное число из среза строки; Long.MIN_VALUE — ошибка разбора. */
+    private static long parseLong(String s, int start, int end) {
+        if (start >= end) return Long.MIN_VALUE;
+        int i = start;
+        boolean neg = false;
+        if (s.charAt(i) == '-') {
+            neg = true;
+            i++;
+        }
+        if (i >= end) return Long.MIN_VALUE;
+        long v = 0;
+        for (; i < end; i++) {
+            char c = s.charAt(i);
+            if (c < '0' || c > '9') return Long.MIN_VALUE;
+            v = v * 10 + (c - '0');
+            if (v < 0) return Long.MIN_VALUE;
+        }
+        return neg ? -v : v;
     }
 
     /** TCP-замер до host:port напрямую (наше приложение исключено из VPN). */

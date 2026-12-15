@@ -492,21 +492,11 @@ public class WarpTunnelService extends VpnService {
             try {
                 String cfg;
                 synchronized (nativeLock) { cfg = GoBackend.awgGetConfig(h); }
-                if (cfg != null && handshakeSec(cfg) > 0) return true;
+                if (cfg != null && Stats.uapiHandshakeSec(cfg) > 0) return true;
             } catch (Throwable ignored) {
             }
         }
         return false;
-    }
-
-    private static long handshakeSec(String uapi) {
-        for (String line : uapi.split("\n")) {
-            if (line.startsWith("last_handshake_time_sec=")) {
-                try { return Long.parseLong(line.substring(line.indexOf('=') + 1).trim()); }
-                catch (Throwable ignored) { return 0; }
-            }
-        }
-        return 0;
     }
 
     /**
@@ -524,21 +514,32 @@ public class WarpTunnelService extends VpnService {
             out.add(new String[]{host, cur.isEmpty() ? "51820" : cur});
             return out;
         }
-        // ротация anycast-IP выключена: доверяем только адресу из конфига
+        boolean sameCfg = sig != 0 && sig == lastGoodSig;
+        java.util.Random rnd = new java.util.Random();
+
+        // ротация anycast-IP выключена: доверяем только адресу из конфига,
+        // но порядок портов всё равно случайный (кроме прошлого рабочего)
         if (!rotateHost) {
-            out.add(new String[]{host, "443"});
-            if (!cur.isEmpty()) out.add(new String[]{host, cur});
-            out.add(new String[]{host, "500"});
-            out.add(new String[]{host, "53"});
+            java.util.LinkedHashSet<String> seen = new java.util.LinkedHashSet<>();
+            if (sameCfg && lastGoodPort != null && !lastGoodPort.isEmpty()) {
+                seen.add(lastGoodPort);
+                out.add(new String[]{host, lastGoodPort});
+            }
+            java.util.ArrayList<String> ports = new java.util.ArrayList<>();
+            for (String p : new String[]{"443", cur, "500", "53", "4500", "1701", "2408"}) {
+                if (!p.isEmpty() && !seen.contains(p) && !ports.contains(p)) ports.add(p);
+            }
+            java.util.Collections.shuffle(ports, rnd);
+            for (String p : ports) {
+                if (seen.add(p)) out.add(new String[]{host, p});
+            }
             return out;
         }
 
         // запоминаем рабочий endpoint только для того же конфига: иначе после
         // переключения на другой WARP первые попытки уходят в прошлый сервер.
-        // Сначала пробуем все anycast-хосты на самых живучих портах (443/500),
-        // и только потом остальные порты: за бюджет 45с нужно успеть проверить
-        // больше одного IP, а не сжечь всё время на 7 портов одного хоста.
-        boolean sameCfg = sig != 0 && sig == lastGoodSig;
+        // Порядок хостов (кроме основного) и портов перемешивается на каждый
+        // коннект: фиксированная последовательность перебора — фингерпринт.
         java.util.LinkedHashSet<String> seen = new java.util.LinkedHashSet<>();
 
         java.util.List<String> hosts = new java.util.ArrayList<>();
@@ -546,7 +547,12 @@ public class WarpTunnelService extends VpnService {
         // awg-go не резолвит hostname: если DNS не сработал, host остался строкой —
         // такой endpoint движку бесполезен, сразу идём по anycast-IP
         if (isIpLiteral(host) && !hosts.contains(host)) hosts.add(host);
-        for (String h : WARP_HOSTS) if (!hosts.contains(h)) hosts.add(h);
+        java.util.ArrayList<String> rest = new java.util.ArrayList<>();
+        for (String h : WARP_HOSTS) {
+            if (!hosts.contains(h) && !rest.contains(h)) rest.add(h);
+        }
+        java.util.Collections.shuffle(rest, rnd);
+        hosts.addAll(rest);
 
         java.util.List<String[]> ordered = new java.util.ArrayList<>();
         java.util.function.BiConsumer<String, String> add = (h, p) -> {
@@ -555,17 +561,34 @@ public class WarpTunnelService extends VpnService {
             if (seen.add(h + ":" + p)) ordered.add(new String[]{h, p});
         };
         String primary = hosts.get(0);
-        add.accept(primary, "443");
         if (sameCfg && lastGoodPort != null && !lastGoodPort.isEmpty()) add.accept(primary, lastGoodPort);
-        if (!cur.isEmpty()) add.accept(primary, cur);
-        add.accept(primary, "500");
-        for (int i = 1; i < hosts.size(); i++) {
-            add.accept(hosts.get(i), "443");
-            add.accept(hosts.get(i), "500");
+        // первая волна: все хосты на самых живучих портах 443/500 (порядок случаен)
+        for (String h : hosts) {
+            if (rnd.nextBoolean()) {
+                add.accept(h, "443");
+                add.accept(h, "500");
+            } else {
+                add.accept(h, "500");
+                add.accept(h, "443");
+            }
         }
-        for (String p : new String[]{"4500", "1701", "53", "2408"}) add.accept(primary, p);
-        for (int i = 1; i < hosts.size() && ordered.size() < 26; i++) {
-            for (String p : new String[]{"4500", "53", "1701", "2408"}) add.accept(hosts.get(i), p);
+        // вторая волна: остальные порты в случайном порядке по хостам
+        java.util.ArrayList<String> extra = new java.util.ArrayList<>();
+        for (String p : new String[]{cur, "4500", "1701", "53", "2408", "443", "500"}) {
+            if (!p.isEmpty() && !extra.contains(p)) extra.add(p);
+        }
+        java.util.Collections.shuffle(extra, rnd);
+        java.util.ArrayList<String> hostOrder = new java.util.ArrayList<>(hosts);
+        if (hostOrder.size() > 1) {
+            String first = hostOrder.remove(0);
+            java.util.Collections.shuffle(hostOrder, rnd);
+            hostOrder.add(0, first);
+        }
+        for (String p : extra) {
+            for (String h : hostOrder) {
+                if (ordered.size() >= 26) break;
+                add.accept(h, p);
+            }
         }
         return ordered;
     }
@@ -599,78 +622,104 @@ public class WarpTunnelService extends VpnService {
         return h.startsWith("162.159.") || h.startsWith("188.114.");
     }
 
-    private static String endpointPort(String ini) {
-        for (String line : ini.split("\n")) {
-            String t = line.trim();
-            int eq = t.indexOf('=');
-            if (eq < 0) continue;
-            if (!t.substring(0, eq).trim().equalsIgnoreCase("endpoint")) continue;
-            String v = t.substring(eq + 1).trim();
-            int colon = v.lastIndexOf(':');
-            if (colon > 0) return v.substring(colon + 1).trim();
+    /** Значение ключа из INI без split: скан по индексам. */
+    private static String iniValue(String ini, String key) {
+        if (ini == null) return "";
+        int len = ini.length();
+        int pos = 0;
+        while (pos < len) {
+            int end = ini.indexOf('\n', pos);
+            if (end < 0) end = len;
+            int s = pos, e = end;
+            while (s < e && ini.charAt(s) <= ' ') s++;
+            while (e > s && ini.charAt(e - 1) <= ' ') e--;
+            int eq = ini.indexOf('=', s);
+            if (eq > s && eq < e) {
+                int ks = s, ke = eq;
+                while (ks < ke && ini.charAt(ks) <= ' ') ks++;
+                while (ke > ks && ini.charAt(ke - 1) <= ' ') ke--;
+                if (ke - ks == key.length() && ini.regionMatches(true, ks, key, 0, ke - ks)) {
+                    int vs = eq + 1, ve = e;
+                    while (vs < ve && ini.charAt(vs) <= ' ') vs++;
+                    while (ve > vs && ini.charAt(ve - 1) <= ' ') ve--;
+                    return ini.substring(vs, ve);
+                }
+            }
+            pos = end + 1;
         }
         return "";
     }
 
-    /** Заменяет Endpoint на host:port. */
+    private static String endpointPort(String ini) {
+        String v = iniValue(ini, "endpoint");
+        if (v.isEmpty()) return "";
+        int colon = v.lastIndexOf(':');
+        if (colon <= 0) return "";
+        return v.substring(colon + 1).trim();
+    }
+
+    /** Заменяет Endpoint на host:port, не пересобирая остальные строки. */
     private static String withEndpoint(String ini, String host, String port) {
-        String[] lines = ini.split("\n", -1);
-        for (int i = 0; i < lines.length; i++) {
-            String t = lines[i].trim();
-            int eq = t.indexOf('=');
-            if (eq < 0) continue;
-            if (!t.substring(0, eq).trim().equalsIgnoreCase("endpoint")) continue;
-            // IPv6-литерал в Endpoint обязан быть в скобках: [2606:...]:2408
-            String hostPart = host != null && host.contains(":") && !host.startsWith("[")
-                    ? "[" + host + "]" : host;
-            lines[i] = "Endpoint = " + hostPart + ":" + port;
-            break;
+        if (ini == null) return null;
+        int len = ini.length();
+        int pos = 0;
+        while (pos < len) {
+            int nl = ini.indexOf('\n', pos);
+            int lineEnd = nl < 0 ? len : nl;
+            int s = pos, e = lineEnd;
+            while (s < e && ini.charAt(s) <= ' ') s++;
+            while (e > s && ini.charAt(e - 1) <= ' ') e--;
+            int eq = ini.indexOf('=', s);
+            if (eq > s && eq < e) {
+                int ks = s, ke = eq;
+                while (ks < ke && ini.charAt(ks) <= ' ') ks++;
+                while (ke > ks && ini.charAt(ke - 1) <= ' ') ke--;
+                if (ke - ks == 8 && ini.regionMatches(true, ks, "endpoint", 0, 8)) {
+                    // IPv6-литерал в Endpoint обязан быть в скобках: [2606:...]:2408
+                    String hostPart = host != null && host.contains(":") && !host.startsWith("[")
+                            ? "[" + host + "]" : host;
+                    StringBuilder sb = new StringBuilder(ini.length() + 32);
+                    sb.append(ini, 0, pos);
+                    sb.append("Endpoint = ").append(hostPart).append(':').append(port);
+                    sb.append(ini, lineEnd, len);
+                    return sb.toString();
+                }
+            }
+            if (nl < 0) break;
+            pos = nl + 1;
         }
-        return String.join("\n", lines);
+        return ini;
     }
 
     /** Endpoint без порта: "1.2.3.4:2408" -> "1.2.3.4", "[::1]:500" -> "::1". */
     private static String endpointHost(String ini) {
-        for (String line : ini.split("\n")) {
-            String t = line.trim();
-            int eq = t.indexOf('=');
-            if (eq < 0) continue;
-            if (!t.substring(0, eq).trim().equalsIgnoreCase("endpoint")) continue;
-            String v = t.substring(eq + 1).trim();
-            if (v.startsWith("[")) {
-                int end = v.indexOf(']');
-                if (end > 0) return v.substring(1, end);
-            }
-            int colon = v.lastIndexOf(':');
-            return colon > 0 ? v.substring(0, colon) : v;
+        String v = iniValue(ini, "endpoint");
+        if (v.isEmpty()) return "";
+        if (v.startsWith("[")) {
+            int end = v.indexOf(']');
+            if (end > 0) return v.substring(1, end);
         }
-        return "";
+        int colon = v.lastIndexOf(':');
+        return colon > 0 ? v.substring(0, colon) : v;
     }
 
     /** 3 байта WARP reserved из `Reserved = 1, 2, 3` или base64-строки. */
     private static byte[] reservedBytes(String ini) {
-        for (String line : ini.replace("\r\n", "\n").split("\n")) {
-            String t = line.trim();
-            int eq = t.indexOf('=');
-            if (eq < 0) continue;
-            if (!t.substring(0, eq).trim().equalsIgnoreCase("reserved")) continue;
-            String v = t.substring(eq + 1).trim();
-            if (v.isEmpty()) return null;
-            if (v.contains(",")) {
-                String[] parts = v.split(",");
-                if (parts.length < 3) return null;
-                byte[] out = new byte[3];
-                for (int i = 0; i < 3; i++) {
-                    out[i] = (byte) parseIntSafe(parts[i].trim(), 0);
-                }
-                return out;
+        String v = iniValue(ini, "reserved");
+        if (v.isEmpty()) return null;
+        if (v.contains(",")) {
+            String[] parts = v.split(",");
+            if (parts.length < 3) return null;
+            byte[] out = new byte[3];
+            for (int i = 0; i < 3; i++) {
+                out[i] = (byte) parseIntSafe(parts[i].trim(), 0);
             }
-            try {
-                byte[] dec = android.util.Base64.decode(v, android.util.Base64.DEFAULT);
-                if (dec.length >= 3) return new byte[]{dec[0], dec[1], dec[2]};
-            } catch (Throwable ignored) {
-            }
-            return null;
+            return out;
+        }
+        try {
+            byte[] dec = android.util.Base64.decode(v, android.util.Base64.DEFAULT);
+            if (dec.length >= 3) return new byte[]{dec[0], dec[1], dec[2]};
+        } catch (Throwable ignored) {
         }
         return null;
     }
@@ -681,12 +730,30 @@ public class WarpTunnelService extends VpnService {
 
     /** Reserved обрабатывает релей — из INI для движка его убираем. */
     private static String stripReserved(String ini) {
-        StringBuilder sb = new StringBuilder(ini.length());
-        for (String line : ini.replace("\r\n", "\n").split("\n", -1)) {
-            String t = line.trim();
-            int eq = t.indexOf('=');
-            if (eq > 0 && t.substring(0, eq).trim().equalsIgnoreCase("reserved")) continue;
-            sb.append(line).append('\n');
+        if (ini == null) return null;
+        int len = ini.length();
+        StringBuilder sb = new StringBuilder(len);
+        int pos = 0;
+        while (pos < len) {
+            int nl = ini.indexOf('\n', pos);
+            int lineEnd = nl < 0 ? len : nl;
+            int s = pos, e = lineEnd;
+            while (s < e && ini.charAt(s) <= ' ') s++;
+            while (e > s && ini.charAt(e - 1) <= ' ') e--;
+            boolean skip = false;
+            int eq = ini.indexOf('=', s);
+            if (eq > s && eq < e) {
+                int ks = s, ke = eq;
+                while (ks < ke && ini.charAt(ks) <= ' ') ks++;
+                while (ke > ks && ini.charAt(ke - 1) <= ' ') ke--;
+                skip = ke - ks == 8 && ini.regionMatches(true, ks, "reserved", 0, 8);
+            }
+            if (!skip) {
+                sb.append(ini, pos, lineEnd);
+                sb.append('\n');
+            }
+            if (nl < 0) break;
+            pos = nl + 1;
         }
         return sb.toString();
     }
@@ -811,7 +878,9 @@ public class WarpTunnelService extends VpnService {
                     }
                 }
 
-                if (tick % 2 == 0) {
+                // уведомление обновляем раз в 4 с (UI-статистика идёт каждый тик):
+                // вдвое меньше IPC/перерисовок системного NotificationManager
+                if (tick % 4 == 0) {
                     updateNotification(Stats.line(rxSpeed, txSpeed, lastPing));
                 }
                 String shownEndpoint = displayEndpoint.isEmpty() ? u.endpoint : displayEndpoint;
@@ -944,46 +1013,53 @@ public class WarpTunnelService extends VpnService {
      * Меняем `Endpoint = host:port` на `Endpoint = <resolved-ip>:port`.
      */
     private static String resolveEndpoint(String raw) {
-        String[] lines = raw.replace("\r\n", "\n").split("\n");
-        for (int i = 0; i < lines.length; i++) {
-            String t = lines[i].trim();
-            if (t.isEmpty()) continue;
+        int len = raw.length();
+        StringBuilder sb = new StringBuilder(len + 8);
+        int pos = 0;
+        while (pos < len) {
+            int nl = raw.indexOf('\n', pos);
+            int lineEnd = nl < 0 ? len : nl;
+            String line = raw.substring(pos, lineEnd);
+            String t = line.trim();
             int eq = t.indexOf('=');
-            if (eq < 0) continue;
-            if (!t.substring(0, eq).trim().equalsIgnoreCase("endpoint")) continue;
-
-            String val = t.substring(eq + 1).trim();
-            String host = val;
-            String port = "";
-            if (val.startsWith("[")) {
-                int end = val.indexOf(']');
-                if (end > 0) {
-                    host = val.substring(1, end);
-                    if (end + 1 < val.length()) port = val.substring(end + 1);
+            if (eq > 0 && t.substring(0, eq).trim().equalsIgnoreCase("endpoint")) {
+                String val = t.substring(eq + 1).trim();
+                String host = val;
+                String port = "";
+                if (val.startsWith("[")) {
+                    int end = val.indexOf(']');
+                    if (end > 0) {
+                        host = val.substring(1, end);
+                        if (end + 1 < val.length()) port = val.substring(end + 1);
+                    }
+                } else {
+                    int colon = val.lastIndexOf(':');
+                    if (colon > 0) {
+                        host = val.substring(0, colon);
+                        port = val.substring(colon);
+                    }
                 }
-            } else {
-                int colon = val.lastIndexOf(':');
-                if (colon > 0) {
-                    host = val.substring(0, colon);
-                    port = val.substring(colon);
+                try {
+                    java.net.InetAddress pick = null;
+                    java.net.InetAddress[] all = java.net.InetAddress.getAllByName(host);
+                    for (java.net.InetAddress a : all) {
+                        if (a instanceof java.net.Inet4Address) { pick = a; break; }
+                    }
+                    if (pick == null && all.length > 0) pick = all[0];
+                    if (pick != null) {
+                        String ip = pick.getHostAddress();
+                        String out = ip.contains(":") ? "[" + ip + "]" : ip;
+                        line = "Endpoint = " + out + port;
+                    }
+                } catch (Exception ignored) {
                 }
             }
-            try {
-                java.net.InetAddress pick = null;
-                java.net.InetAddress[] all = java.net.InetAddress.getAllByName(host);
-                for (java.net.InetAddress a : all) {
-                    if (a instanceof java.net.Inet4Address) { pick = a; break; }
-                }
-                if (pick == null && all.length > 0) pick = all[0];
-                if (pick != null) {
-                    String ip = pick.getHostAddress();
-                    String out = ip.contains(":") ? "[" + ip + "]" : ip;
-                    lines[i] = "Endpoint = " + out + port;
-                }
-            } catch (Exception ignored) {
-            }
+            sb.append(line);
+            if (nl >= 0) sb.append('\n');
+            if (nl < 0) break;
+            pos = lineEnd + 1;
         }
-        return String.join("\n", lines);
+        return sb.toString();
     }
 
     /** "172.16.0.2/32" -> {"172.16.0.2","32"}; "1.2.3.4" -> {"1.2.3.4","32"} */
