@@ -416,6 +416,7 @@ public class MainActivity extends Activity {
                 connectStartedAt = 0;
             }
             if (msg.startsWith("статус: подключено")) {
+                Telemetry.connected();
                 if (srcWarp || msg.contains("(warp")) {
                     warpUp = true;
                     warpBeat = SystemClock.elapsedRealtime();

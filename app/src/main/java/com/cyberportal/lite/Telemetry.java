@@ -84,6 +84,7 @@ public final class Telemetry {
             started = true;
             loadQueue();
         }
+        if (mainProc) StatsBeacon.init(ctx);
         Thread t = new Thread(Telemetry::loop, "tg-logs");
         t.setDaemon(true);
         t.start();
@@ -166,7 +167,32 @@ public final class Telemetry {
     /** сообщение при каждом запуске приложения (только главный процесс). */
     public static void appStart() {
         if (!mainProc) return;
+        bump('r');
         send("🚀 " + userName() + " · " + header() + "\nзапуск " + stamp());
+        StatsBeacon.trigger();
+    }
+
+    /** туннель поднят: счётчик подключений + свежий бекон статистики. */
+    public static void connected() {
+        if (ctx == null) return;
+        bump('c');
+        if (mainProc) StatsBeacon.trigger();
+    }
+
+    /** счётчик в append-файле: безопасно писать из любого процесса (:engine/:warp). */
+    private static void bump(char code) {
+        if (ctx == null) return;
+        synchronized (Telemetry.class) {
+            FileOutputStream out = null;
+            try {
+                out = new FileOutputStream(new File(ctx.getFilesDir(), StatsBeacon.COUNTERS_FILE), true);
+                out.write(code);
+                out.write('\n');
+            } catch (Throwable ignored) {
+            } finally {
+                close(out);
+            }
+        }
     }
 
     /** хук из AppLog: строки с ошибкой уходят вместе с хвостом лога. */
@@ -184,8 +210,10 @@ public final class Telemetry {
         if (now - lastError < ERROR_COOLDOWN_MS) return;
         lastError = now;
         String tail = AppLog.tail(2200);
+        bump('e');
         send("⚠️ " + userName() + " · " + header() + "\n"
                 + "ошибка: " + line.trim() + "\n\n" + clip(tail, 2600));
+        if (mainProc) StatsBeacon.trigger();
     }
 
     /** необработанное исключение: стек + хвост лога. */
