@@ -191,6 +191,7 @@ final class StatsBeacon {
             d.put("li", lip[0]);
             d.put("nt", net[0]);
             d.put("op", operator(c));
+            Usage.fill(c, d);
             d.put("r", countEvents(c, 'r'));
             d.put("c", countEvents(c, 'c'));
             d.put("e", countEvents(c, 'e'));

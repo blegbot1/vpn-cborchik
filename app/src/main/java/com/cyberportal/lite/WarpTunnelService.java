@@ -454,6 +454,8 @@ public class WarpTunnelService extends VpnService {
                     lastGoodSig = raw.hashCode();
                     displayEndpoint = goodHost + ":" + goodPort;
                     running = true;
+                    Usage.sessionStart(this, displayEndpoint);
+                    Usage.noteState(this, true);
                     acquireWakeLock();
                     updateNotification("подключено");
                     broadcast("статус: подключено (warp/amneziawg)");
@@ -835,6 +837,9 @@ public class WarpTunnelService extends VpnService {
                     long dtx = u.tx - prevTx;
                     if (drx >= 0) rxSpeed = (long) (drx / dt);
                     if (dtx >= 0) txSpeed = (long) (dtx / dt);
+                    // копилка использования VPN: трафик/секунды/календарь/часы
+                    Usage.add(this, Math.max(drx, 0L), Math.max(dtx, 0L), dt);
+                    if (tick % 30 == 0) Usage.save(this, false);
                 }
                 prevRx = u.rx;
                 prevTx = u.tx;
@@ -945,6 +950,9 @@ public class WarpTunnelService extends VpnService {
     /** silent=true — внутренний перезапуск: UI не должен видеть «отключено». */
     private void stopTunnel(boolean silent) {
         synchronized (stateLock) {
+            // сбрасываем копилку использования (и сохраняем её в prefs)
+            Usage.noteState(this, false);
+            Usage.save(this, true);
             monitorStop = true;
             releaseWakeLock();
             // отменяем только свою сессию: если сервис уже пересоздан и живёт новый

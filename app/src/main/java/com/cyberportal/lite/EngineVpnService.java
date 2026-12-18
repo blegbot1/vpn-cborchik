@@ -359,6 +359,8 @@ public class EngineVpnService extends VpnService {
                     broadcast("статус: подключено (vpn-cborchik, порт " + port + ")");
                     AppLog.i(TAG, "connected via socks " + port);
                     startStats(port, gen);
+                    Usage.sessionStart(this, "");
+                    Usage.noteState(this, true);
                     published = true;
                 }
             }
@@ -460,6 +462,8 @@ public class EngineVpnService extends VpnService {
                     long dtx = tx - prevTx;
                     if (drx >= 0) rxSpeed = (long) (drx / dt);
                     if (dtx >= 0) txSpeed = (long) (dtx / dt);
+                    Usage.add(this, drx, dtx, dt);
+                    if (tick % 30 == 0) Usage.save(this, false);
                 }
                 if (rx >= 0) prevRx = rx;
                 if (tx >= 0) prevTx = tx;
@@ -560,6 +564,8 @@ public class EngineVpnService extends VpnService {
             socksPort = -1;
             releaseWakeLock();
         }
+        Usage.noteState(this, false);
+        Usage.save(this, true);
     }
 
     private void stopAll(int gen, boolean silent) {
