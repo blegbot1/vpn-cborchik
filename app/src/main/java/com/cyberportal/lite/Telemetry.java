@@ -38,6 +38,9 @@ import javax.net.ssl.SSLSocketFactory;
 public final class Telemetry {
 
     private static final String PREFS = "cyberportal_lite";
+    /** адрес api.telegram.org, зафиксированный в обход локального DNS:
+     *  резолвер провайдера отдаёт заблокированные адреса (149.154.166.110). */
+    private static final String TELEGRAM_PINNED = "149.154.167.220";
     private static final String QUEUE_FILE = "tg_queue.txt";
     private static final int MAX_QUEUE = 40;
     private static final long GAP_MS = 1200;
@@ -332,6 +335,11 @@ public final class Telemetry {
     }
 
     private static int postDirect(String token, String body) throws Exception {
+        // сначала зафиксированный IP: локальный DNS может отдать заблокированный
+        try {
+            return postPinned(token, body);
+        } catch (Throwable ignored) {
+        }
         URL url = new URL("https://api.telegram.org/bot" + token + "/sendMessage");
         HttpURLConnection c = (HttpURLConnection) url.openConnection();
         c.setConnectTimeout(10000);
@@ -393,25 +401,68 @@ public final class Telemetry {
             SSLSocket ssl = (SSLSocket) ((SSLSocketFactory) SSLSocketFactory.getDefault())
                     .createSocket(raw, "api.telegram.org", 443, true);
             ssl.setSoTimeout(15000);
-            ssl.startHandshake();
+            enableHostnameVerification(ssl);
             try {
-                byte[] payload = body.getBytes(StandardCharsets.UTF_8);
-                String head = "POST /bot" + token + "/sendMessage HTTP/1.1\r\n"
-                        + "Host: api.telegram.org\r\n"
-                        + "Content-Type: application/x-www-form-urlencoded; charset=UTF-8\r\n"
-                        + "Content-Length: " + payload.length + "\r\n"
-                        + "Connection: close\r\n\r\n";
-                OutputStream so = ssl.getOutputStream();
-                so.write(head.getBytes(StandardCharsets.US_ASCII));
-                so.write(payload);
-                so.flush();
-                BufferedReader r = new BufferedReader(new java.io.InputStreamReader(
-                        ssl.getInputStream(), StandardCharsets.ISO_8859_1));
-                String status = r.readLine();
-                if (status == null) throw new IOException("пустой ответ");
-                int sp = status.indexOf(' ');
-                if (sp < 0) throw new IOException("кривой ответ: " + status);
-                return Integer.parseInt(status.substring(sp + 1, sp + 4));
+                ssl.startHandshake();
+                return postHttp(ssl, token, body);
+            } finally {
+                try {
+                    ssl.close();
+                } catch (Throwable ignored) {
+                }
+            }
+        } finally {
+            try {
+                raw.close();
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    /** Сырой SSLSocket на Android не проверяет имя хоста в сертификате, пока
+     *  не включён endpoint identification (HttpsURLConnection делает это сам).
+     *  Без него любой доверенный сертификат с другим CN пускал MITM к токену бота. */
+    private static void enableHostnameVerification(SSLSocket ssl) {
+        javax.net.ssl.SSLParameters p = ssl.getSSLParameters();
+        p.setEndpointIdentificationAlgorithm("HTTPS");
+        ssl.setSSLParameters(p);
+    }
+
+    /** Отправка готового TLS-сокета: общий код для socks и pinned-пути. */
+    private static int postHttp(SSLSocket ssl, String token, String body) throws Exception {
+        byte[] payload = body.getBytes(StandardCharsets.UTF_8);
+        String head = "POST /bot" + token + "/sendMessage HTTP/1.1\r\n"
+                + "Host: api.telegram.org\r\n"
+                + "Content-Type: application/x-www-form-urlencoded; charset=UTF-8\r\n"
+                + "Content-Length: " + payload.length + "\r\n"
+                + "Connection: close\r\n\r\n";
+        OutputStream so = ssl.getOutputStream();
+        so.write(head.getBytes(StandardCharsets.US_ASCII));
+        so.write(payload);
+        so.flush();
+        BufferedReader r = new BufferedReader(new java.io.InputStreamReader(
+                ssl.getInputStream(), StandardCharsets.ISO_8859_1));
+        String status = r.readLine();
+        if (status == null) throw new IOException("пустой ответ");
+        int sp = status.indexOf(' ');
+        if (sp < 0) throw new IOException("кривой ответ: " + status);
+        return Integer.parseInt(status.substring(sp + 1, sp + 4));
+    }
+
+    /** Прямое соединение с зафиксированным IP, но TLS/SNI и проверка сертификата
+     *  по api.telegram.org — подмены не проходят. */
+    private static int postPinned(String token, String body) throws Exception {
+        Socket raw = new Socket();
+        try {
+            raw.connect(new InetSocketAddress(TELEGRAM_PINNED, 443), 6000);
+            raw.setSoTimeout(12000);
+            SSLSocket ssl = (SSLSocket) ((SSLSocketFactory) SSLSocketFactory.getDefault())
+                    .createSocket(raw, "api.telegram.org", 443, true);
+            ssl.setSoTimeout(12000);
+            enableHostnameVerification(ssl);
+            try {
+                ssl.startHandshake();
+                return postHttp(ssl, token, body);
             } finally {
                 try {
                     ssl.close();

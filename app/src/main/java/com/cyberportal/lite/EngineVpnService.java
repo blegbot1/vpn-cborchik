@@ -121,6 +121,8 @@ public class EngineVpnService extends VpnService {
     public int onStartCommand(Intent intent, int flags, int startId) {
         String action = intent == null ? null : intent.getAction();
         if (ACTION_ABORT.equals(action)) {
+            // запуск через startForegroundService обязан сразу перейти в foreground
+            startForeground(NOTIF_ID, notification("отключение..."));
             AppLog.w(TAG, "abort: kill engine process");
             // забываем выбор: после killProcess система не должна поднять
             // сервис обратно на том же (возможно зависшем) сервере
@@ -134,6 +136,7 @@ public class EngineVpnService extends VpnService {
             return START_NOT_STICKY;
         }
         if (ACTION_STOP.equals(action) || (intent == null && lastSelection().isEmpty())) {
+            startForeground(NOTIF_ID, notification("отключение..."));
             // явный стоп или система подняла сервис, а конфига для восстановления
             // нет — гасим; сохранённый выбор чистим, чтобы не поднимать VPN сам
             getSharedPreferences(PREFS, MODE_PRIVATE).edit()

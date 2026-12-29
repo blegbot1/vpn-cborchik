@@ -132,6 +132,8 @@ public class WarpTunnelService extends VpnService {
         SharedPreferences sp = getSharedPreferences(PREFS, MODE_PRIVATE);
 
         if (ACTION_ABORT.equals(action)) {
+            // запуск через startForegroundService обязан сразу перейти в foreground
+            startForeground(NOTIF_ID, notification("отключение..."));
             AppLog.w(TAG, "abort: kill warp process");
             // забываем конфиг: после killProcess система не должна поднять
             // сервис обратно на том же (возможно зависшем) endpoint'е
@@ -148,6 +150,7 @@ public class WarpTunnelService extends VpnService {
         }
 
         if (ACTION_STOP.equals(action)) {
+            startForeground(NOTIF_ID, notification("отключение..."));
             // явный стоп: забываем конфиг, иначе система поднимет сервис обратно
             AppLog.i(TAG, "явный стоп");
             sp.edit().putBoolean(KEY_WANT, false).remove(KEY_RAW).apply();
@@ -870,7 +873,9 @@ public class WarpTunnelService extends VpnService {
                         if (giveUp || !restartTunnel(rawCfg, gen)) {
                             synchronized (stateLock) {
                                 if (gen != runGen) return;
-                                AppLog.w(TAG, "watchdog: перезапуск не удался, выключаю VPN");
+                                AppLog.w(TAG, giveUp
+                                        ? "watchdog: лимит рестартов исчерпан, выключаю VPN"
+                                        : "watchdog: перезапуск не удался, выключаю VPN");
                                 broadcast("статус: туннель мёртв — VPN выключен, интернет напрямую");
                                 getSharedPreferences(PREFS, MODE_PRIVATE).edit()
                                         .putBoolean(KEY_WANT, false).apply();

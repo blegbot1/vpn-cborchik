@@ -95,6 +95,17 @@
         android:textColor="#ff8aa0b0"
         android:textSize="12sp" />
 
+    <Button
+        android:id="@+id/btn_export_warp"
+        android:layout_width="match_parent"
+        android:layout_height="42dp"
+        android:layout_marginTop="6dp"
+        android:background="@drawable/hacker_button_bg"
+        android:fontFamily="monospace"
+        android:text="ЭКСПОРТ WARP · ZIP / ДРУГОЕ ПРИЛОЖЕНИЕ"
+        android:textColor="#ff8ac8a8"
+        android:textSize="11sp" />
+
     <TextView
         android:id="@+id/warp_status"
         android:layout_width="match_parent"

@@ -45,7 +45,10 @@ import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.FileOutputStream;
 import java.io.InputStream;
+import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -82,6 +85,8 @@ public class MainActivity extends Activity {
 
     private static final String PREFS = "cyberportal_lite";
     private static final int REQ_WARP_FILE = 91;
+    private static final int REQ_EXPORT_ZIP = 92;
+    private File pendingExportZip = null;
 
     private static final String[] WARP_COUNTRIES = {
             "DE", "US", "GB", "NL", "FR", "JP", "SG", "TR", "PL", "FI",
@@ -156,6 +161,7 @@ public class MainActivity extends Activity {
     /* warp screen */
     private ButtonLike btnGenWarp;
     private ButtonLike btnGenAll;
+    private ButtonLike btnExportWarp;
     private ButtonLike btnWarpParams;
     private TextView warpStatus;
     private TextView warpParamsSummary;
@@ -209,6 +215,9 @@ public class MainActivity extends Activity {
      *  Нужен сторожевому таймеру, чтобы поднимать туннель, если его убила
      *  система или движок молча отвалился. */
     private boolean wantOn = false;
+    /** автореконнект из watchdog'а возможен только пока экран открыт:
+     *  в фоне startService(ctx, svc) кидает BackgroundServiceStartNotAllowedException. */
+    private volatile boolean resumed = false;
     private int reconnectCount = 0;
     private long lastWatchdogAt = 0;
     private int lostTicks = 0;
@@ -270,7 +279,8 @@ public class MainActivity extends Activity {
                     toast("не удалось подключиться за " + (CONNECT_TIMEOUT_MS / 1000) + " с");
                 }
             }
-            if (wantOn && !connecting && !vpnOn()) {
+            // в фоне реконнект не поднимать: API 31+ запрещает startService из фона
+            if (resumed && wantOn && !connecting && !vpnOn()) {
                 // две подряд проверки: единичный пропуск статистики (сеть,
                 // заморозка процесса, очередь broadcast) не должен рвать сеанс
                 if (delayed) lostTicks = 0; else lostTicks++;
@@ -426,6 +436,9 @@ public class MainActivity extends Activity {
                 }
                 if (killSwitch != null) killSwitch.deactivate();
             } else if (msg.startsWith("статус: отключено") || msg.startsWith("ошибка")) {
+                // туннель мог и не подниматься (start failed): до сброса флагов
+                // запоминаем, был ли живой сеанс — иначе Kill Switch орёт зря
+                boolean wasUp = warpOn() || engineOn();
                 // гасим только тот сервис, который это прислал: в соседнем
                 // процессе может уже работать новый туннель
                 if (srcWarp) {
@@ -445,7 +458,7 @@ public class MainActivity extends Activity {
                 // Kill Switch: неожиданный обрыв (не ручной стоп) → тревожный режим.
                 // wantOn=true значит пользователь хочет держать туннель; при ручном
                 // stopAll() он уже false и тревога не поднимается.
-                if (wantOn && !connecting && killSwitch != null) {
+                if (wasUp && wantOn && !connecting && killSwitch != null) {
                     killSwitch.activate();
                 }
             }
@@ -570,6 +583,7 @@ public class MainActivity extends Activity {
 
         btnGenWarp = new ButtonLike((TextView) findViewById(R.id.btn_gen_warp));
         btnGenAll = new ButtonLike((TextView) findViewById(R.id.btn_gen_all));
+        btnExportWarp = new ButtonLike((TextView) findViewById(R.id.btn_export_warp));
         btnWarpParams = new ButtonLike((TextView) findViewById(R.id.btn_warp_params));
         warpStatus = findViewById(R.id.warp_status);
         warpParamsSummary = findViewById(R.id.warp_params_summary);
@@ -1546,6 +1560,7 @@ public class MainActivity extends Activity {
         setupWarpCountries();
         btnGenWarp.setOnClickListener(v -> generateWarp());
         if (btnGenAll != null) btnGenAll.setOnClickListener(v -> generateAllWarps());
+        if (btnExportWarp != null) btnExportWarp.setOnClickListener(v -> exportWarpsDialog());
         if (btnWarpParams != null) btnWarpParams.setOnClickListener(v -> warpParamsDialog());
         btnConnectWarp.setOnClickListener(v -> {
             if (generatedWarpRaw == null || generatedWarpRaw.trim().isEmpty()) {
@@ -1848,6 +1863,148 @@ public class MainActivity extends Activity {
             if (WARP_COUNTRIES[i].equals(code)) return WARP_COUNTRY_NAMES[i];
         }
         return code;
+    }
+
+    /* ---- экспорт WARP в другие приложения ---- */
+
+    private List<String[]> collectWarpExportEntries() {
+        List<String[]> out = new ArrayList<>();
+        Set<String> seenRaw = new HashSet<>();
+        JSONArray arr = warpEntries();
+        for (int i = 0; i < arr.length(); i++) {
+            JSONObject o = arr.optJSONObject(i);
+            if (o == null) continue;
+            String raw = o.optString("raw");
+            if (raw.isEmpty() || !seenRaw.add(raw)) continue;
+            out.add(new String[]{o.optString("name"), raw});
+        }
+        for (ConfigItem it : items) {
+            if (it == null || !ConfigItem.TYPE_WARP.equals(it.type)) continue;
+            if (it.raw == null || it.raw.isEmpty() || !seenRaw.add(it.raw)) continue;
+            out.add(new String[]{it.name, it.raw});
+        }
+        // страновые — первыми в каноническом порядке кнопки «ВСЕ СТРАНЫ»
+        List<String[]> sorted = new ArrayList<>();
+        for (String code : WARP_COUNTRIES) {
+            for (int i = 0; i < out.size(); i++) {
+                String[] e = out.get(i);
+                if (e != null && e[1] != null
+                        && Pattern.compile("(?m)^#\\s*" + code + "\\s*$").matcher(e[1]).find()) {
+                    sorted.add(e);
+                    out.set(i, null);
+                    break;
+                }
+            }
+        }
+        for (String[] e : out) if (e != null) sorted.add(e);
+        return sorted;
+    }
+
+    private void exportWarpsDialog() {
+        final List<String[]> entries = collectWarpExportEntries();
+        if (entries.isEmpty()) {
+            toast("пока нет WARP — нажми «WARP · ВСЕ СТРАНЫ»");
+            return;
+        }
+        String msg = "Найдено WARP: " + entries.size() + "\n\n"
+                + "AmneziaWG (iPhone/Android): ZIP с маскировкой. На Android файл скачивается в «Загрузки», "
+                + "в AmneziaWG нажми + → «Импорт из файла или архива». На iPhone открой ZIP в AmneziaWG.\n\n"
+                + "WG Tunnel / WireGuard: чистый ZIP без маскировки (WG Tunnel принимает ZIP прямо из «Поделиться»).";
+        String[] itemsTxt = {
+                "AmneziaWG · скачать ZIP в «Загрузки» (с маскировкой)",
+                "AmneziaWG · поделиться ZIP (Telegram, файлы, другие)",
+                "WG Tunnel / WireGuard · скачать чистый ZIP",
+                "WG Tunnel · отправить ZIP прямо в приложение",
+        };
+        new AlertDialog.Builder(this)
+                .setTitle("Экспорт WARP")
+                .setMessage(msg)
+                .setItems(itemsTxt, (d, which) -> {
+                    if (which == 0) prepareWarpZip(true, false, "WARP-AmneziaWG.zip");
+                    else if (which == 1) prepareWarpZip(true, true, "WARP-AmneziaWG.zip");
+                    else if (which == 2) prepareWarpZip(false, false, "WARP-WireGuard.zip");
+                    else prepareWarpZip(false, true, "WARP-WireGuard.zip");
+                })
+                .setNegativeButton("отмена", null)
+                .show();
+    }
+
+    private void prepareWarpZip(boolean keepMask, boolean share, String fileName) {
+        final List<String[]> entries = collectWarpExportEntries();
+        toast("собираю ZIP…");
+        new Thread(() -> {
+            File out = new File(new File(getCacheDir(), "exports"), fileName);
+            try {
+                int count = WarpExport.buildZip(entries, keepMask, out, WARP_COUNTRIES, WARP_COUNTRY_NAMES);
+                final int n = count;
+                runOnUiThread(() -> {
+                    if (share) shareWarpZip(out);
+                    else saveWarpZip(out);
+                    warpStatus.setText("экспортировано конфигов: " + n + " · " + out.getName());
+                });
+            } catch (Throwable t) {
+                runOnUiThread(() -> toast("экспорт не удался: " + t.getMessage()));
+            }
+        }, "warp-export-build").start();
+    }
+
+    private void saveWarpZip(File zip) {
+        if (Build.VERSION.SDK_INT >= 29) {
+            try {
+                android.content.ContentValues cv = new android.content.ContentValues();
+                cv.put(android.provider.MediaStore.Downloads.DISPLAY_NAME, zip.getName());
+                cv.put(android.provider.MediaStore.Downloads.MIME_TYPE, "application/zip");
+                cv.put(android.provider.MediaStore.Downloads.RELATIVE_PATH,
+                        android.os.Environment.DIRECTORY_DOWNLOADS);
+                android.net.Uri uri = getContentResolver().insert(
+                        android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI, cv);
+                if (uri == null) throw new java.io.IOException("MediaStore вернул null");
+                try (InputStream in = new java.io.FileInputStream(zip);
+                     OutputStream out = getContentResolver().openOutputStream(uri, "wt")) {
+                    if (out == null) throw new java.io.IOException("нет доступа к Downloads");
+                    byte[] buf = new byte[16384];
+                    int n;
+                    while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+                    out.flush();
+                } catch (Throwable t) {
+                    try { getContentResolver().delete(uri, null, null); } catch (Throwable ignored) { }
+                    throw t;
+                }
+                toast("Сохранено в Загрузки: " + zip.getName()
+                        + "\nAmneziaWG → + → импорт из файла или архива");
+            } catch (Throwable t) {
+                toast("не удалось сохранить в Загрузки: " + t.getMessage());
+            }
+            return;
+        }
+        pendingExportZip = zip;
+        Intent i = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+        i.addCategory(Intent.CATEGORY_OPENABLE);
+        i.setType("application/zip");
+        i.putExtra(Intent.EXTRA_TITLE, zip.getName());
+        try {
+            startActivityForResult(i, REQ_EXPORT_ZIP);
+        } catch (Throwable t) {
+            pendingExportZip = null;
+            shareWarpZip(zip);
+        }
+    }
+
+    private void shareWarpZip(File zip) {
+        try {
+            android.net.Uri uri = ExportProvider.uriFor(zip);
+            Intent send = new Intent(Intent.ACTION_SEND);
+            send.setType("application/zip");
+            send.putExtra(Intent.EXTRA_STREAM, uri);
+            send.putExtra(Intent.EXTRA_SUBJECT, zip.getName());
+            send.setClipData(ClipData.newRawUri(zip.getName(), uri));
+            send.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            Intent chooser = Intent.createChooser(send, "Отправить WARP ZIP в…");
+            chooser.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            startActivity(chooser);
+        } catch (Throwable t) {
+            toast("не удалось открыть отправку: " + t.getMessage());
+        }
     }
 
     /** WARP/AWG-конфиг загружается только из файла — без ручного ввода. */
@@ -2450,27 +2607,14 @@ public class MainActivity extends Activity {
     /** Зависший нативный start нельзя прервать иначе как сняв процесс :engine:
      *  иначе он держит nativeLock и блокирует любой следующий запуск движка. */
     private void abortEngine() {
-        try {
-            Intent i = new Intent(this, EngineVpnService.class);
-            i.setAction(EngineVpnService.ACTION_ABORT);
-            startService(i);
-        } catch (Throwable t) {
-            // фон/ограничения: хотя бы просим сервис остановиться
-            try { stopService(new Intent(this, EngineVpnService.class)); } catch (Throwable ignored) { }
-        }
+        sendStop(EngineVpnService.class, EngineVpnService.ACTION_ABORT);
     }
 
     /** То же для WARP: нативный awgTurnOn на мёртвом endpoint'е может висеть
      *  минутами под nativeLock — обычный ACTION_STOP его не прервёт, поэтому
      *  снимаем процесс :warp. */
     private void abortWarp() {
-        try {
-            Intent i = new Intent(this, WarpTunnelService.class);
-            i.setAction(WarpTunnelService.ACTION_ABORT);
-            startService(i);
-        } catch (Throwable t) {
-            try { stopService(new Intent(this, WarpTunnelService.class)); } catch (Throwable ignored) { }
-        }
+        sendStop(WarpTunnelService.class, WarpTunnelService.ACTION_ABORT);
     }
 
     private boolean ensureVpnPermission() {
@@ -2493,6 +2637,29 @@ public class MainActivity extends Activity {
             if (pendingAction == 1) startEngineNow();
             else if (pendingAction == 2) startWarpNow();
             pendingAction = 0;
+        } else if (requestCode == REQ_EXPORT_ZIP) {
+            if (resultCode != RESULT_OK || data == null || data.getData() == null
+                    || pendingExportZip == null) {
+                pendingExportZip = null;
+                return;
+            }
+            final File src = pendingExportZip;
+            pendingExportZip = null;
+            android.net.Uri dst = data.getData();
+            new Thread(() -> {
+                try (InputStream in = new java.io.FileInputStream(src);
+                     OutputStream out = getContentResolver().openOutputStream(dst, "wt")) {
+                    if (out == null) throw new java.io.IOException("нет доступа к файлу");
+                    byte[] buf = new byte[16384];
+                    int n;
+                    while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+                    out.flush();
+                    runOnUiThread(() -> toast("ZIP сохранён: " + dst.getLastPathSegment()
+                            + "\nВ AmneziaWG: + → импорт из файла или архива"));
+                } catch (Throwable t) {
+                    runOnUiThread(() -> toast("не удалось сохранить ZIP: " + t.getMessage()));
+                }
+            }, "warp-export-copy").start();
         } else if (requestCode == REQ_WARP_FILE) {
             if (resultCode != RESULT_OK || data == null || data.getData() == null) return;
             android.net.Uri uri = data.getData();
@@ -2569,15 +2736,27 @@ public class MainActivity extends Activity {
         refreshStatus();
     }
 
-    /** Отправляет сервису его собственный ACTION_STOP. startService отсюда
-     *  безопасен: сервис уже запущен и на переднем плане. */
+    /** Отправляет сервису его ACTION_STOP/ABORT. Если сервис уже дох или
+     *  система не пускает фоновый start — пробуем foreground, затем stopService.
+     *  НЕ логируем: Telemetry считает 'fail' ошибкой и шлёт ⚠️ в Telegram. */
     private void sendStop(Class<?> svc, String action) {
+        Intent i = new Intent(this, svc);
+        i.setAction(action);
         try {
-            Intent i = new Intent(this, svc);
-            i.setAction(action);
             startService(i);
-        } catch (Throwable t) {
-            AppLog.w("CPLite/UI", "stop intent failed: " + t);
+            return;
+        } catch (Throwable ignored) {
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            try {
+                startForegroundService(i);
+                return;
+            } catch (Throwable ignored) {
+            }
+        }
+        try {
+            stopService(new Intent(this, svc));
+        } catch (Throwable ignored) {
         }
     }
 
@@ -2894,6 +3073,7 @@ public class MainActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        resumed = true;
         startAmbientAnimations();
         if (currentTab == TAB_VPN) { startIdlePulse(); setAmbient(true); }
         else { stopIdlePulse(); setAmbient(false); }
@@ -2908,6 +3088,7 @@ public class MainActivity extends Activity {
 
     @Override
     protected void onPause() {
+        resumed = false;
         setAmbient(false);
         stopIdlePulse();
         ui.removeCallbacks(sessionTicker);

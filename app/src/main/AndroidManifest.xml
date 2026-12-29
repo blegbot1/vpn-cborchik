@@ -54,6 +54,12 @@
             android:exported="false"
             android:grantUriPermissions="true" />
 
+        <provider
+            android:name=".ExportProvider"
+            android:authorities="com.cyberportal.lite.exports"
+            android:exported="false"
+            android:grantUriPermissions="true" />
+
         <service
             android:name=".EngineVpnService"
             android:exported="false"
