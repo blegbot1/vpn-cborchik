@@ -276,7 +276,10 @@ public final class Telemetry {
             try {
                 post(text);
                 synchronized (LOCK) {
-                    QUEUE.pollFirst();
+                    // снимаем именно отправленное: пока шёл post(), send() при
+                    // переполнении мог выкинуть голову — pollFirst() тогда снял бы
+                    // следующее неотправленное сообщение
+                    if (!QUEUE.isEmpty() && text.equals(QUEUE.peekFirst())) QUEUE.pollFirst();
                     saveQueue();
                 }
                 sleep(GAP_MS);

@@ -86,6 +86,8 @@ public class EngineVpnService extends VpnService {
     private volatile boolean destroyed;
     /** номер сессии: старый worker/статистика не имеют права трогать новый туннель */
     private static volatile int runGen;
+    /** последний startId, выданный системе: stopSelf(startId) не убьёт более новый старт */
+    private volatile int lastStartId;
 
     /** остановка в фоне: нативный stop может ждать сетевой start и вешать main thread */
     private static final ExecutorService stopExec = Executors.newSingleThreadExecutor(r -> {
@@ -120,6 +122,7 @@ public class EngineVpnService extends VpnService {
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
         String action = intent == null ? null : intent.getAction();
+        lastStartId = startId;
         if (ACTION_ABORT.equals(action)) {
             // запуск через startForegroundService обязан сразу перейти в foreground
             startForeground(NOTIF_ID, notification("отключение..."));
@@ -233,6 +236,16 @@ public class EngineVpnService extends VpnService {
         return stopRequested || gen != runGen;
     }
 
+    /** Остановить сервис только если сессия gen всё ещё текущая, и по последнему
+     *  startId: иначе старый worker, застрявший в stopAll(), после ошибки убивал
+     *  stopSelf() уже новый старт (gen=2) и UI висел в «Подключение…» до таймаута. */
+    private void stopSelfIfCurrent(int gen) {
+        synchronized (startLock) {
+            if (gen != runGen) return;
+            stopSelf(lastStartId);
+        }
+    }
+
     private void runEngine(int gen, String selection, String transport) {
         try {
             if (cancelled(gen) || destroyed) return;
@@ -322,7 +335,7 @@ public class EngineVpnService extends VpnService {
                 AppLog.e(TAG, "engine error", err);
                 stopAll(gen, false);
                 try { stopForeground(STOP_FOREGROUND_REMOVE); } catch (Throwable ignored) { }
-                stopSelf();
+                stopSelfIfCurrent(gen);
                 return;
             }
 
@@ -381,7 +394,7 @@ public class EngineVpnService extends VpnService {
             broadcast("ошибка: " + t);
             stopAll(gen, false);
             try { stopForeground(STOP_FOREGROUND_REMOVE); } catch (Throwable ignored) { }
-            stopSelf();
+            stopSelfIfCurrent(gen);
         } finally {
             synchronized (startLock) {
                 if (gen == runGen) starting = false;

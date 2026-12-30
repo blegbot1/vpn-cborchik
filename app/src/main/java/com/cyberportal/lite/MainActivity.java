@@ -3183,6 +3183,9 @@ public class MainActivity extends Activity {
         ui.removeCallbacks(sessionTicker);
         ui.removeCallbacks(autoPing);
         ui.removeCallbacks(watchdog);
+        // снимаем и отложенные checkUpdates/fallback-лямбды: иначе они
+        // срабатывали на уже уничтоженной Activity (лишний поток/утечка)
+        ui.removeCallbacksAndMessages(null);
         super.onDestroy();
     }
 }
