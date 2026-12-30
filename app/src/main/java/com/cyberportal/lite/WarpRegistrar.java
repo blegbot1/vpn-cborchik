@@ -191,9 +191,17 @@ public final class WarpRegistrar {
         if (sp != null) {
             int fails = sp.getInt("warp_reg_fail_count", 0);
             long lastFail = sp.getLong("warp_reg_last_fail_time", 0);
+            long since = System.currentTimeMillis() - lastFail;
+            // сутки без попыток — сеть/DPI могли измениться, начинаем заново
+            if (lastFail > 0 && since > 24L * 3600L * 1000L) {
+                fails = 0;
+                sp.edit().putInt("warp_reg_fail_count", 0).apply();
+            }
             if (fails >= 3) {
-                long backoffMs = 30000L * fails; // 30с, 60с, 90с…
-                if (System.currentTimeMillis() - lastFail < backoffMs) {
+                // backoff 30с, 60с, 90с… но не больше 10 минут: иначе после
+                // серии неудач живую сеть так и не проверим
+                long backoffMs = Math.min(30000L * fails, 600000L);
+                if (since < backoffMs) {
                     useCloud = false;
                 }
             }
@@ -219,7 +227,7 @@ public final class WarpRegistrar {
             }
         } else if (useCloud && sp != null) {
             // неудача — увеличиваем счётчик и фиксируем время
-            int fails = sp.getInt("warp_reg_fail_count", 0) + 1;
+            int fails = Math.min(sp.getInt("warp_reg_fail_count", 0) + 1, 1000);
             sp.edit()
                     .putInt("warp_reg_fail_count", fails)
                     .putLong("warp_reg_last_fail_time", System.currentTimeMillis())

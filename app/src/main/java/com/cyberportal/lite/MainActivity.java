@@ -252,7 +252,10 @@ public class MainActivity extends Activity {
             // тогда отсчёт начинаем сейчас, иначе таймаут не сработает никогда
             // и «Подключение…» останется навсегда.
             if (connecting && connectStartedAt <= 0) connectStartedAt = now;
-            if (connecting && connectStartedAt > 0
+            // в фоне таймаут не обрабатываем: обработка дёргает startService,
+            // а Android 12+ запрещает старт FGS из фона → шторм ошибок в TG.
+            // Вернёмся на экран — resumed=true и следующий тик всё разрулит.
+            if (resumed && connecting && connectStartedAt > 0
                     && now - connectStartedAt > CONNECT_TIMEOUT_MS) {
                 boolean wasWarp = warpMode;
                 String failed = selectionTitle();
@@ -266,7 +269,7 @@ public class MainActivity extends Activity {
                     connectStartedAt = now;
                     toast("«" + failed + "» не отвечает — включаю автовыбор");
                     ui.postDelayed(() -> {
-                        if (!isFinishing() && !isDestroyed()) {
+                        if (resumed && !isFinishing() && !isDestroyed()) {
                             applyAutoSelection();
                             startEngine("auto");
                         }
