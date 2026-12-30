@@ -269,7 +269,8 @@ public class MainActivity extends Activity {
                     connectStartedAt = now;
                     toast("«" + failed + "» не отвечает — включаю автовыбор");
                     ui.postDelayed(() -> {
-                        if (resumed && !isFinishing() && !isDestroyed()) {
+                        // пользователь мог нажать «стоп» за эти 1.5 с — не поднимаем VPN заново
+                        if (resumed && wantOn && !isFinishing() && !isDestroyed()) {
                             applyAutoSelection();
                             startEngine("auto");
                         }
@@ -424,7 +425,8 @@ public class MainActivity extends Activity {
                     }
                 }
             }
-            if (msg.contains("подключено") || msg.contains("отключено") || msg.startsWith("ошибка")) {
+            if (msg.contains("подключено") || msg.contains("отключено") || msg.startsWith("ошибка")
+                    || msg.startsWith("движок: ошибка")) {
                 connecting = false;
                 connectStartedAt = 0;
             }
@@ -495,7 +497,7 @@ public class MainActivity extends Activity {
         connecting = true;
         connectStartedAt = SystemClock.elapsedRealtime();
         ui.postDelayed(() -> {
-            if (isFinishing() || isDestroyed()) return;
+            if (!wantOn || isFinishing() || isDestroyed()) return;
             toast("«" + failed + "» не отвечает — включаю автовыбор");
             applyAutoSelection();
             startEngine("auto");
@@ -924,7 +926,7 @@ public class MainActivity extends Activity {
             // зависший процесс, иначе новая сессия встанет в очередь навсегда
             abortEngine();
             ui.postDelayed(() -> {
-                if (!isFinishing() && !isDestroyed()) startEngine(selection);
+                if (wantOn && !isFinishing() && !isDestroyed()) startEngine(selection);
             }, 1200L);
             return;
         }

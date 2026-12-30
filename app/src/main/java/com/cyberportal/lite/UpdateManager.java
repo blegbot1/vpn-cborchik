@@ -70,19 +70,31 @@ public final class UpdateManager {
         return Uri.parse("content://" + ApkProvider.AUTHORITY + "/update.apk");
     }
 
+    /** Одна проверка/докачка на процесс: второй экран/поток не должен открывать
+     *  тот же .part и дописывать в него параллельно. */
+    private static final java.util.concurrent.atomic.AtomicBoolean RUNNING =
+            new java.util.concurrent.atomic.AtomicBoolean(false);
+
     /** Проверка/скачивание в фоне, ответ приходит в main thread. */
     public static void check(final Context ctx, final boolean manual, final Cb cb) {
         final Handler main = new Handler(Looper.getMainLooper());
         final Context app = ctx.getApplicationContext();
         new Thread(() -> {
             Result r;
-            try {
-                r = doCheck(app, manual);
-            } catch (Throwable t) {
-                AppLog.e(TAG, "проверка обновления", t);
-                if (!manual) markChecked(app, System.currentTimeMillis());
+            if (!RUNNING.compareAndSet(false, true)) {
                 r = new Result();
-                r.status = "обновления: ошибка — " + shortErr(t);
+                r.status = "обновления уже проверяются";
+            } else {
+                try {
+                    r = doCheck(app, manual);
+                } catch (Throwable t) {
+                    AppLog.e(TAG, "проверка обновления", t);
+                    if (!manual) markChecked(app, System.currentTimeMillis());
+                    r = new Result();
+                    r.status = "обновления: ошибка — " + shortErr(t);
+                } finally {
+                    RUNNING.set(false);
+                }
             }
             final Result out = r;
             main.post(() -> cb.onResult(out));

@@ -297,7 +297,11 @@ public class WarpTunnelService extends VpnService {
             String base = resolveEndpoint(cfg.raw);
             byte[] reserved = reservedBytes(cfg.raw);
             boolean useRelay = reserved != null && !isZeroReserved(reserved);
-            boolean cfCfg = isCloudflare(base, endpointHost(base));
+            // Cloudflare-признак считаем по ИСХОДНОМУ конфигу: после resolveEndpoint
+            // engage.cloudflareclient.com уже заменён на IP, и подменённый DNS-ответ
+            // (не 162.159/188.114) выключал DPI-маскировку и ротацию anycast.
+            boolean cfCfg = isCloudflare(cfg.raw, endpointHost(cfg.raw))
+                    || isCloudflare(base, endpointHost(base));
             // настройки DPI-маскировки из UI (обманки I, jitter, агрессив, ротация IP)
             WarpRegistrar.MaskOpts maskOpts = WarpRegistrar.MaskOpts.fromPrefs(
                     getSharedPreferences("cyberportal_lite", MODE_PRIVATE));
@@ -522,18 +526,21 @@ public class WarpTunnelService extends VpnService {
         boolean sameCfg = sig != 0 && sig == lastGoodSig;
         java.util.Random rnd = new java.util.Random();
 
-        // ротация anycast-IP выключена: доверяем только адресу из конфига,
-        // но порядок портов всё равно случайный (кроме прошлого рабочего)
+        // ротация anycast-IP выключена: основной хост — из конфига (или прошлый
+        // рабочий), но если DNS не сработал и в конфиге остался hostname
+        // (awg-go его не резолвит) — падаем на WARP_HOSTS, а не фейлим все попытки.
         if (!rotateHost) {
-            java.util.LinkedHashSet<String> seen = new java.util.LinkedHashSet<>();
-            if (sameCfg && lastGoodPort != null && !lastGoodPort.isEmpty()) {
-                seen.add(lastGoodPort);
-                out.add(new String[]{host, lastGoodPort});
+            java.util.ArrayList<String> hosts = new java.util.ArrayList<>();
+            if (sameCfg && lastGoodHost != null && !lastGoodHost.isEmpty() && isIpLiteral(lastGoodHost))
+                hosts.add(lastGoodHost);
+            if (isIpLiteral(host) && !hosts.contains(host)) hosts.add(host);
+            if (hosts.isEmpty()) {
+                for (String h2 : WARP_HOSTS) {
+                    if (!hosts.contains(h2)) hosts.add(h2);
+                }
             }
             // :500 — основной живой порт WARP (проверено на ПК и телефоне):
-            // сначала все anycast-хосты на :500 в рамках бюджета, потом :443,
-            // потом остальные порты. Раньше :443 и :500 шли вперемешку по
-            // хостам, и на 15 попытках часть хостов на :500 вообще не успевала.
+            // сначала :500, потом :443, потом остальные порты
             java.util.ArrayList<String> restPorts = new java.util.ArrayList<>();
             for (String p : new String[]{cur, "53", "4500", "1701", "2408"}) {
                 if (!p.isEmpty() && !p.equals("500") && !p.equals("443") && !restPorts.contains(p)) restPorts.add(p);
@@ -548,8 +555,13 @@ public class WarpTunnelService extends VpnService {
                 ports.remove(lastGoodPort);
                 ports.add(0, lastGoodPort);
             }
-            for (String p : ports) {
-                if (seen.add(p)) out.add(new String[]{host, p});
+            java.util.LinkedHashSet<String> seen = new java.util.LinkedHashSet<>();
+            for (int hi = 0; hi < hosts.size(); hi++) {
+                String h = hosts.get(hi);
+                for (String p : ports) {
+                    if (out.size() >= 26) return out;
+                    if (seen.add(h + ":" + p)) out.add(new String[]{h, p});
+                }
             }
             return out;
         }
@@ -896,6 +908,10 @@ public class WarpTunnelService extends VpnService {
                     }
                 }
 
+                // пока шёл pingTcp (до 2.5 с), туннель могли остановить: запоздалый
+                // stats-broadcast после ignoreBroadcastsUntil=+500мс снова зажигал
+                // в UI «Подключено» на уже выключенном сервисе
+                if (monitorStop || !running || handle != h || gen != runGen) return;
                 // уведомление обновляем раз в 4 с (UI-статистика идёт каждый тик):
                 // вдвое меньше IPC/перерисовок системного NotificationManager
                 if (tick % 4 == 0) {
