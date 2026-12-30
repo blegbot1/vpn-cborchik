@@ -530,11 +530,24 @@ public class WarpTunnelService extends VpnService {
                 seen.add(lastGoodPort);
                 out.add(new String[]{host, lastGoodPort});
             }
-            java.util.ArrayList<String> ports = new java.util.ArrayList<>();
-            for (String p : new String[]{"443", cur, "500", "53", "4500", "1701", "2408"}) {
-                if (!p.isEmpty() && !seen.contains(p) && !ports.contains(p)) ports.add(p);
+            // :500 — основной живой порт WARP (проверено на ПК и телефоне):
+            // сначала все anycast-хосты на :500 в рамках бюджета, потом :443,
+            // потом остальные порты. Раньше :443 и :500 шли вперемешку по
+            // хостам, и на 15 попытках часть хостов на :500 вообще не успевала.
+            java.util.ArrayList<String> restPorts = new java.util.ArrayList<>();
+            for (String p : new String[]{cur, "53", "4500", "1701", "2408"}) {
+                if (!p.isEmpty() && !p.equals("500") && !p.equals("443") && !restPorts.contains(p)) restPorts.add(p);
             }
-            java.util.Collections.shuffle(ports, rnd);
+            java.util.Collections.shuffle(restPorts, rnd);
+            java.util.ArrayList<String> ports = new java.util.ArrayList<>();
+            ports.add("500");
+            ports.add("443");
+            ports.addAll(restPorts);
+            if (sameCfg && lastGoodPort != null && !lastGoodPort.isEmpty()) {
+                // прошлый рабочий порт — первым
+                ports.remove(lastGoodPort);
+                ports.add(0, lastGoodPort);
+            }
             for (String p : ports) {
                 if (seen.add(p)) out.add(new String[]{host, p});
             }
@@ -566,21 +579,16 @@ public class WarpTunnelService extends VpnService {
             if (seen.add(h + ":" + p)) ordered.add(new String[]{h, p});
         };
         String primary = hosts.get(0);
-        if (sameCfg && lastGoodPort != null && !lastGoodPort.isEmpty()) add.accept(primary, lastGoodPort);
-        // первая волна: все хосты на самых живучих портах 443/500 (порядок случаен)
-        for (String h : hosts) {
-            if (rnd.nextBoolean()) {
-                add.accept(h, "443");
-                add.accept(h, "500");
-            } else {
-                add.accept(h, "500");
-                add.accept(h, "443");
-            }
-        }
-        // вторая волна: остальные порты в случайном порядке по хостам
+        String goodP = (sameCfg && lastGoodPort != null && !lastGoodPort.isEmpty()) ? lastGoodPort : "";
+        if (!goodP.isEmpty()) add.accept(primary, goodP);
+        // первая волна: ВСЕ хосты на :500 (живой порт WARP) — успеваем в бюджет
+        for (String h : hosts) add.accept(h, "500");
+        // вторая волна: все хосты на :443 (реже режут, но бывает жив)
+        for (String h : hosts) add.accept(h, "443");
+        // третья волна: остальные порты в случайном порядке по хостам
         java.util.ArrayList<String> extra = new java.util.ArrayList<>();
-        for (String p : new String[]{cur, "4500", "1701", "53", "2408", "443", "500"}) {
-            if (!p.isEmpty() && !extra.contains(p)) extra.add(p);
+        for (String p : new String[]{goodP, cur, "4500", "1701", "53", "2408"}) {
+            if (!p.isEmpty() && !p.equals("500") && !p.equals("443") && !extra.contains(p)) extra.add(p);
         }
         java.util.Collections.shuffle(extra, rnd);
         java.util.ArrayList<String> hostOrder = new java.util.ArrayList<>(hosts);

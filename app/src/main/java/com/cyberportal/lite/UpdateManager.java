@@ -412,14 +412,19 @@ public final class UpdateManager {
 
     private static void download(String url, File dst) throws Exception {
         Exception last = null;
-        for (int attempt = 1; attempt <= 3; attempt++) {
+        // .part привязан к URL (в нём тег версии): обрывок чужого релиза
+        // не должен подмешиваться к новому apk
+        File tmp = partFile(dst, url);
+        for (int attempt = 1; attempt <= 4; attempt++) {
             try {
-                downloadOnce(url, dst);
+                downloadOnce(url, dst, tmp);
+                cleanupParts(dst, tmp);
                 return;
             } catch (Exception e) {
                 last = e;
-                AppLog.w(TAG, "скачивание apk, попытка " + attempt + "/3: " + e);
-                if (attempt < 3) {
+                long have = tmp.exists() ? tmp.length() : 0;
+                AppLog.w(TAG, "скачивание apk, попытка " + attempt + "/4 (есть " + have + " б): " + e);
+                if (attempt < 4) {
                     try {
                         Thread.sleep(1500L * attempt);
                     } catch (InterruptedException ie) {
@@ -432,19 +437,49 @@ public final class UpdateManager {
         throw last != null ? last : new IOException("скачивание apk не удалось");
     }
 
-    private static void downloadOnce(String url, File dst) throws Exception {
-        HttpURLConnection c = open(url);
-        File tmp = new File(dst.getParentFile(), dst.getName() + ".part");
+    private static File partFile(File dst, String url) {
+        return new File(dst.getParentFile(), dst.getName() + "." + Integer.toHexString(url.hashCode()) + ".part");
+    }
+
+    private static void cleanupParts(File dst, File keep) {
+        try {
+            File[] list = dst.getParentFile() == null ? null : dst.getParentFile().listFiles();
+            if (list == null) return;
+            String prefix = dst.getName() + ".";
+            for (File f : list) {
+                if (f.equals(keep)) continue;
+                String n = f.getName();
+                if (n.startsWith(prefix) && n.endsWith(".part")) f.delete();
+            }
+        } catch (Throwable ignored) { }
+    }
+
+    private static void downloadOnce(String url, File dst, File tmp) throws Exception {
+        long have = tmp.exists() ? tmp.length() : 0;
+        if (have > MAX_APK) {
+            tmp.delete();
+            have = 0;
+        }
+        HttpURLConnection c = open(url, have > 0 ? ("bytes=" + have + "-") : null);
         try {
             int code = c.getResponseCode();
-            if (code != 200) {
+            boolean append;
+            if (code == 206 && have > 0) {
+                append = true;
+            } else if (code == 200) {
+                // сервер не поддержал Range — качаем с нуля
+                append = false;
+                have = 0;
+            } else {
+                if (have > 0) tmp.delete(); // 416 и прочее: следующий заход с нуля
                 throw new IOException("скачивание " + code);
             }
-            long want = c.getContentLengthLong();
+            long len = c.getContentLengthLong();
+            long want = len > 0 ? have + len : -1;
             if (want > MAX_APK) throw new IOException("apk слишком большой: " + want);
-            long got = 0;
+            long got = have;
             try (InputStream in = c.getInputStream();
-                 FileOutputStream out = new FileOutputStream(tmp)) {
+                 FileOutputStream out = new FileOutputStream(tmp, append)) {
                 byte[] buf = new byte[64 * 1024];
                 int n;
                 while ((n = in.read(buf)) > 0) {
@@ -464,11 +499,14 @@ public final class UpdateManager {
             if (!tmp.renameTo(dst)) throw new IOException("не переименовал apk");
         } finally {
             c.disconnect();
-            if (tmp.exists()) tmp.delete();
         }
     }
 
     private static HttpURLConnection open(String url) throws Exception {
+        return open(url, null);
+    }
+
+    private static HttpURLConnection open(String url, String range) throws Exception {
         // редиректы разворачиваем вручную: только https и только хосты GitHub,
         // иначе подменённый ответ/ссылка могут увести загрузку apk на чужой сервер
         String cur = url;
@@ -489,6 +527,7 @@ public final class UpdateManager {
             c.setInstanceFollowRedirects(false);
             c.setRequestProperty("User-Agent", "vpn-cborchik");
             c.setRequestProperty("Accept", "application/vnd.github+json");
+            if (range != null) c.setRequestProperty("Range", range);
             int code = c.getResponseCode();
             if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308) {
                 String loc = c.getHeaderField("Location");

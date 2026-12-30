@@ -102,8 +102,8 @@ android {
         applicationId "com.cyberportal.lite"
         minSdk 28
         targetSdk 34
-        versionCode 27
-        versionName "2.16"
+        versionCode 28
+        versionName "2.17"
         buildConfigField "String", "TG_SEALED", "\"${tgSealed}\""
         buildConfigField "String", "TG_K1", "\"${tgKeyParts[0]}\""
         buildConfigField "String", "TG_K2", "\"${tgKeyParts[1]}\""
