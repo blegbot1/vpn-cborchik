@@ -650,6 +650,9 @@ public class MainActivity extends Activity {
 
         items.addAll(Store.load(this));
         if (items.isEmpty()) preloadDefaultWarp();
+        // разовая чистка осиротевших WARP в списке серверов: старые сборки
+        // удаляли WARP только из «МОИ WARP», а во вкладке СЕРВЕРЫ он оставался
+        pruneOrphanWarpItems();
         // после перезапуска приложения проводник WARP из prefs может быть пуст
         // (старые сборки не сохраняли его) — берём конфиг из списка, иначе
         // кнопка «подключиться к WARP» молча ничего не делает
@@ -2066,6 +2069,48 @@ public class MainActivity extends Activity {
         return false;
     }
 
+    /**
+     * «МОИ WARP» (warp_saved) — источник истины. WARP-записи в items (вкладка
+     * СЕРВЕРЫ), которых там уже нет, — мусор от старых удалений: убираем.
+     * Если warp_saved пуст (старая сборка/первый запуск) — не трогаем.
+     */
+    private void pruneOrphanWarpItems() {
+        try {
+            JSONArray arr = warpEntries();
+            if (arr.length() == 0) return;
+            java.util.Set<String> raws = new java.util.HashSet<>();
+            java.util.Set<String> names = new java.util.HashSet<>();
+            for (int i = 0; i < arr.length(); i++) {
+                JSONObject o = arr.optJSONObject(i);
+                if (o == null) continue;
+                String r = o.optString("raw");
+                String n = o.optString("name");
+                if (r != null && !r.isEmpty()) raws.add(r);
+                if (n != null && !n.isEmpty()) names.add(n);
+            }
+            ConfigItem selBefore = (selected >= 0 && selected < items.size()) ? items.get(selected) : null;
+            boolean changed = false;
+            for (int i = items.size() - 1; i >= 0; i--) {
+                ConfigItem it = items.get(i);
+                if (it == null || !ConfigItem.TYPE_WARP.equals(it.type)) continue;
+                if (raws.contains(it.raw) || names.contains(it.name)) continue;
+                items.remove(i);
+                changed = true;
+            }
+            if (changed) {
+                if (selBefore != null) {
+                    int ns = items.indexOf(selBefore);
+                    if (ns >= 0) selected = ns;
+                    else { selected = 0; extraPicked = false; }
+                }
+                if (selected >= items.size()) selected = items.size() - 1;
+                if (selected < 0) selected = 0;
+                Store.save(this, items);
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
     /** убирает прежние страновые WARP-профили из списка и из серверов. */
     private void pruneCountryWarps() {
         JSONArray arr = warpEntries();
@@ -2135,6 +2180,8 @@ public class MainActivity extends Activity {
         JSONArray arr = warpEntries();
         JSONObject victim = arr.optJSONObject(index);
         String removed = victim == null ? null : victim.optString("raw");
+        String removedName = victim == null ? null : victim.optString("name");
+        ConfigItem selBefore = (selected >= 0 && selected < items.size()) ? items.get(selected) : null;
         JSONArray next = new JSONArray();
         for (int i = 0; i < arr.length(); i++) {
             if (i == index) continue;
@@ -2142,6 +2189,30 @@ public class MainActivity extends Activity {
             if (o != null) next.put(o);
         }
         persistWarpEntries(next);
+        // тот же WARP лежит ещё и в списке серверов (items, вкладка СЕРВЕРЫ):
+        // без синхронного удаления он оставался там после удаления из «МОИ WARP»
+        boolean itemsChanged = false;
+        for (int i = items.size() - 1; i >= 0; i--) {
+            ConfigItem it = items.get(i);
+            if (it == null || !ConfigItem.TYPE_WARP.equals(it.type)) continue;
+            boolean sameRaw = removed != null && !removed.isEmpty() && removed.equals(it.raw);
+            boolean sameName = removedName != null && !removedName.isEmpty() && removedName.equals(it.name);
+            if (sameRaw || sameName) {
+                items.remove(i);
+                itemsChanged = true;
+            }
+        }
+        if (itemsChanged) {
+            if (selBefore != null) {
+                int ns = items.indexOf(selBefore);
+                if (ns >= 0) selected = ns;
+                else { selected = 0; extraPicked = false; }
+            }
+            if (selected >= items.size()) selected = items.size() - 1;
+            if (selected < 0) selected = 0;
+            Store.save(this, items);
+            rebuildExtraServers();
+        }
         // удалили активный конфиг — переключаемся на первый из оставшихся
         if (removed != null && removed.equals(generatedWarpRaw)) {
             JSONObject first = next.optJSONObject(0);
